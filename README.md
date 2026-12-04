@@ -56,6 +56,37 @@ Check wikipedia for more info, https://en.wikipedia.org/wiki/Reed–Solomon_erro
 ### Installing
 Download binary release from https://github.com/wangyu-/UDPspeeder/releases
 
+### Building with Docker Compose
+Build the project using the included Docker Compose configuration:
+
+```bash
+docker compose run --build --rm builder
+```
+
+The resulting `speederv2` binary is written to the project directory.
+
+### Running and debugging with Docker Compose
+Start the development container and build a debug binary:
+
+```bash
+docker compose up -d --build dev
+docker compose exec dev make fast
+```
+
+Run the program in the container, replacing the example arguments as needed:
+
+```bash
+docker compose exec dev ./speederv2 -s -l0.0.0.0:4096 -r 127.0.0.1:7777 -f20:10 -k passwd
+```
+
+To debug with GDB, pass the same program arguments and set breakpoints in GDB:
+
+```bash
+docker compose exec dev gdb --args ./speederv2 -s -l0.0.0.0:4096 -r 127.0.0.1:7777 -f20:10 -k passwd
+```
+
+In GDB, use `break main` and `run`. The development service publishes UDP port 4096; change the port mapping in `compose.yaml` to match the port used by `-l`. Stop the service with `docker compose down`.
+
 ### Running (improves UDP traffic only)
 Assume your server ip is 44.55.66.77, you have a service listening on udp port 7777.
 

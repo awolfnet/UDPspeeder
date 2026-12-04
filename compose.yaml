@@ -1,0 +1,25 @@
+services:
+  builder:
+    image: udpspeeder:dev
+    build:
+      context: .
+    volumes:
+      - .:/src
+    working_dir: /src
+
+  dev:
+    image: udpspeeder:dev
+    build:
+      context: .
+    volumes:
+      - .:/src
+    working_dir: /src
+    command: ["sleep", "infinity"]
+    stdin_open: true
+    tty: true
+    cap_add:
+      - SYS_PTRACE
+    security_opt:
+      - seccomp:unconfined
+    ports:
+      - "4096:4096/udp"
