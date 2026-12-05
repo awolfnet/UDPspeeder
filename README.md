@@ -87,6 +87,11 @@ docker compose exec dev gdb --args ./speederv2 -s -l0.0.0.0:4096 -r 127.0.0.1:77
 
 In GDB, use `break main` and `run`. The development service publishes UDP port 4096; change the port mapping in `compose.yaml` to match the port used by `-l`. Stop the service with `docker compose down`.
 
+### Running and debugging in VS Code
+When VS Code is attached to the `dev` container and the repository is open as the workspace, select **UDP Speeder (server)** in Run and Debug and press F5. VS Code builds the debug binary before launching it. Set breakpoints in the source files as usual.
+
+The launch configuration uses UDP port 4096 and forwards to `127.0.0.1:7777`; edit `args` in `.vscode/launch.json` for your endpoints or options. Ensure the local port is available and update the `dev` service port mapping in `compose.yaml` if you change it.
+
 ### Running (improves UDP traffic only)
 Assume your server ip is 44.55.66.77, you have a service listening on udp port 7777.
 
