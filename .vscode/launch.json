@@ -1,0 +1,25 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "UDP Speeder (server)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/speederv2",
+            "args": [
+                "-s",
+                "-l0.0.0.0:4096",
+                "-r",
+                "127.0.0.1:7777",
+                "-f20:10"
+            ],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "preLaunchTask": "Build UDP Speeder (debug)"
+        }
+    ]
+}
