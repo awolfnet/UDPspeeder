@@ -44,6 +44,8 @@ This story covers only the management endpoint, the CLI tool and client commands
 - The administrator runs a separate tool, for example `speederctl`, on the same host and points it at that endpoint, for example `speederctl -S /run/speederv2.sock client list`.
 - Each command gets a reply. On success, the tool prints the result and exits with 0. On failure, it prints an error message and exits with a non-zero status.
 - If the process is not running or the endpoint is not reachable, the tool says so clearly.
+- A `ping` command checks that the endpoint is reachable, for use by scripts and monitoring.
+- `speederctl -h` prints usage.
 - If the endpoint is enabled on a client-mode instance, client commands are rejected with a clear error saying they are only available on the server.
 
 ### 3.2 Listing Clients
@@ -53,15 +55,18 @@ This story covers only the management endpoint, the CLI tool and client commands
 - Address (IP:port).
 - Local listen address the client's packets arrive on.
 - Time since first seen.
-- Time since the last packet.
+- Time since the last packet received from the client. Traffic from the `-r` target does not count, so a client that has gone away shows a growing value even while the target keeps sending to it. This is the value that tells the administrator a connection is dead.
 - Number of active sessions.
-- Packets and bytes in each direction (client to server, server to client), from the existing `stat_t` counters.
+- Packets and bytes received from the client (RX) and sent to the client (TX), from the existing `stat_t` counters. Because the tool only runs on the server, RX and TX are always seen from the server. They count original traffic: RX is what is delivered to the `-r` target after FEC decoding, and TX is what comes from the `-r` target before FEC encoding.
 
 A summary line shows the number of clients and the `max_conn_num` limit.
 
 ### 3.3 Showing One Client
 
-`client show <ip:port>` shows everything from `client list` for that client, plus the original and FEC packet and byte counts in each direction, as `stat_t` records them.
+`client show <ip:port>` shows everything from `client list` for that client, plus:
+
+- Time since the last packet in either direction, which is what the idle timeout (`server_conn_timeout`) uses.
+- Next to the original RX and TX counts, the FEC packet and byte counts: the packets actually received from and sent to the client on the wire, including redundant packets.
 
 If no client has that address, the command fails with a clear error.
 
@@ -88,6 +93,7 @@ The exact syntax is decided during implementation.
 ```text
 speederctl [-S <socket>] [--json] <command>
 
+ping                         check that the endpoint is reachable
 client list                  list all clients
 client show <ip:port>        details of one client
 client kill <ip:port>        disconnect one client
@@ -96,10 +102,26 @@ client kill <ip:port>        disconnect one client
 Example output of `client list` (illustrative):
 
 ```text
-ADDRESS              LISTEN          FIRST SEEN  LAST PKT  SESSIONS  C->S PKT  C->S BYTES  S->C PKT  S->C BYTES
-203.0.113.7:51820    0.0.0.0:4096    2h13m       0.2s      1         1203345   1.1G        1180022   980M
-198.51.100.20:40112  0.0.0.0:4096    5m02s       12s       3         5521      2.3M        5410      2.0M
-2 clients (max 200)
+ADDRESS               LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES
+203.0.113.7:51820     0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M
+198.51.100.20:40112   0.0.0.0:4096  5m02s       12s        3         5521     2.3M      5410     2.0M
+192.0.2.44:60001      0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G
+3 clients (max 200)
+```
+
+The third client has sent nothing for 37 minutes, while the `-r` target keeps sending to it. Its session stays active, so neither timeout removes it. This is the kind of dead connection `client kill` is for.
+
+Example output of `client show 192.0.2.44:60001` (illustrative):
+
+```text
+address        192.0.2.44:60001
+listen         0.0.0.0:4096
+first seen     1d03h
+last recv      37m12s
+last activity  0.1s   (either direction; used by the idle timeout)
+sessions       1
+rx             original 3402117 pkt / 2.9G    fec 3980021 pkt / 3.6G
+tx             original 3519004 pkt / 3.4G    fec 4102230 pkt / 4.1G
 ```
 
 ## 5. Implementation Guide
@@ -127,6 +149,7 @@ ADDRESS              LISTEN          FIRST SEEN  LAST PKT  SESSIONS  C->S PKT  C
 
 - `conn_info_t` already has `addr`, `last_active_time`, `stat` and `local_listen_fd`. The listen address can be found from `local_listen_fd` with `getsockname()`, or recorded when the client is created.
 - Add the time the client was first seen, set where `local_listen_cb` creates a new `conn_info_t`.
+- Add the time the last packet was received from the client, set in `local_listen_cb`. `last_active_time` cannot be used for this, because packets from the `-r` target also refresh it.
 - The session count comes from `conn_info.conv_manager.s.get_size()`.
 - If multiple listen ports are added later, the listen address column already shows which port each client uses. No other change to this story is needed.
 
@@ -151,6 +174,8 @@ ADDRESS              LISTEN          FIRST SEEN  LAST PKT  SESSIONS  C->S PKT  C
 - `client kill` does not block the address. Its purpose is cleaning up dead connections, not access control.
 - The management feature is for the server on Linux only.
 - The endpoint is reachable only through a Unix domain socket, not over TCP.
+- Clients are identified only by IP:port; no client ID is added. A client that reconnects from the same address after a kill or a timeout has the same identity, and only its first-seen time differs.
+- Traffic is labeled RX and TX from the server's point of view, because the tool only runs on the server.
 
 ## 8. Acceptance Criteria
 
@@ -158,7 +183,9 @@ ADDRESS              LISTEN          FIRST SEEN  LAST PKT  SESSIONS  C->S PKT  C
 - [ ] The endpoint is a Unix domain socket with owner-only permissions by default; no TCP endpoint exists.
 - [ ] Builds for platforms other than Linux still compile and work as before, and reject the management option with a clear error.
 - [ ] A separate CLI tool connects to the endpoint, gets a reply for every command and exits with a meaningful status.
-- [ ] `client list` shows every client with address, listen address, first-seen time, time since last packet, session count and per-direction packets and bytes.
+- [ ] `client list` shows every client with address, listen address, first-seen time, time since the last packet from the client, session count, and RX and TX packets and bytes.
+- [ ] A client that has stopped sending shows a growing time since its last packet, even while the `-r` target keeps sending to it.
+- [ ] `ping` replies when the endpoint is up, and `speederctl -h` prints usage.
 - [ ] `client show` shows one client in detail and fails clearly for an unknown address.
 - [ ] `client kill` releases all of the client's resources immediately, including its sessions' sockets, without affecting other clients.
 - [ ] A killed client that keeps sending is accepted again as a new client.
