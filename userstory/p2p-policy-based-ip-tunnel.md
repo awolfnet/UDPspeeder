@@ -23,6 +23,8 @@ These roles only describe UDP transport establishment. Both peers must support b
 
 The tunnel is stateless. There is no handshake, no heartbeat, no session expiry and no disconnect detection. Once the first valid packet from the client arrives at the server, the tunnel becomes a peer-to-peer tunnel. The server only needs to remember the client's IP address and UDP port. That endpoint may change at any time because of NAT rebinding or a roaming client, so the server updates it from each valid packet it receives.
 
+The tunnel relies on regular application traffic from the client to keep NAT mappings alive. Deployments with long idle periods may lose server-to-client traffic until the client sends again.
+
 ### 2.2 Server Peer
 
 - Listen on a configurable UDP port on its public IP address.
