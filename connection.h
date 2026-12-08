@@ -246,11 +246,14 @@ struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for cl
     ev_timer timer;
     // my_timer_t timer;
 
-    u64_t last_active_time;
+    u64_t last_active_time;  // refreshed by packets in either direction; used by the idle timeout
+    u64_t last_recv_time = 0;   // refreshed only by packets received from the client (server only)
+    u64_t first_seen_time = 0;  // server only
     stat_t stat;
 
     struct ev_loop *loop = 0;
     int local_listen_fd;
+    address_t local_listen_addr;  // server only: the listen address this client's packets arrive on
 
     int remote_fd;       // only used for client
     fd64_t remote_fd64;  // only used for client
@@ -316,6 +319,7 @@ struct conn_manager_t  // manager for connections. for client,we dont need conn_
     conn_info_t &find_insert(address_t addr);     // be aware,the address may change after rehash
 
     int erase(unordered_map<address_t, conn_info_t *>::iterator erase_it);
+    int kill(const address_t &addr);  // remove a client at once, even if it still has sessions
     int clear_inactive();
     int clear_inactive0();
 };

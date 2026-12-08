@@ -154,6 +154,8 @@ developer options:
     --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you
                                           can change fec encode parameters dynamically, check readme.md in repository for
                                           supported commands.
+    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to list and
+                                          disconnect clients at runtime. The socket is created with mode 0600.
     -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax
     -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax
     --decode-buf          <number>        size of buffer of fec decoder,u nit: packet, default: 2000
@@ -178,6 +180,32 @@ echo timeout 5 > fifo.file
 echo queue-len 100 > fifo.file
 echo mode 0 > fifo.file
 ```
+
+#### Client management: `--mgmt-sock` and `speederctl`
+On a Linux server, `--mgmt-sock <path>` opens a local management socket. The `speederctl` tool, built together with `speederv2`, uses it to show connected clients and to disconnect them at runtime:
+```
+./speederv2 -s -l0.0.0.0:4096 -r127.0.0.1:7777 -k "passwd" --mgmt-sock /run/speederv2.sock
+
+./speederctl -S /run/speederv2.sock ping                         # check that the socket is reachable
+./speederctl -S /run/speederv2.sock client list                  # list all clients
+./speederctl -S /run/speederv2.sock client show 203.0.113.7:51820
+./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820
+./speederctl -S /run/speederv2.sock --json client list           # JSON for scripts and monitoring
+```
+Example of `client list`:
+```
+ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES
+203.0.113.7:51820  0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M
+192.0.2.44:60001   0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G
+2 clients (max 200)
+```
+- Clients are identified by their address exactly as printed here and in the `new connection from ...` log line, including `[...]` for IPv6.
+- `LAST RECV` is the time since the last packet *from the client*. Traffic from the `-r` target does not count. A client that has gone away keeps a session open as long as the target keeps sending to it, so the idle timeouts never remove it; a large `LAST RECV` shows such a dead connection.
+- RX and TX are seen from the server: RX is received from the client, TX is sent to it. They count original packets; `client show` and the JSON output also show the FEC packets on the wire.
+- `client kill` frees the client's FEC state, sessions and sockets at once. It is meant for cleaning up dead connections: the address is not blocked, and if the client keeps sending it is accepted again as a new client.
+- The socket is created with mode 0600, so only the user running `speederv2` can use it. It is removed on exit; a stale socket left by a crash is replaced at the next start.
+- Only Linux is supported. Only `ping` works on a client (`-c`) instance; `client` commands are server only.
+- `speederctl` exit status: 0 success, 1 the server rejected the command, 2 cannot connect, 3 usage error or timeout. See `speederctl -h`.
 
 
 # wiki

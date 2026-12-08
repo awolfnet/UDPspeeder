@@ -7,6 +7,7 @@
 
 #include "common.h"
 #include "log.h"
+#include "mgmt.h"
 
 #include <random>
 #include <cmath>
@@ -647,6 +648,7 @@ int set_buf_size(int fd, int socket_buf_size) {
 }
 
 void myexit(int a) {
+    mgmt_cleanup();
     if (enable_log_color)
         printf("%s\n", RESET);
     // clear_iptables_rule();

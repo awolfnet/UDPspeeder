@@ -22,6 +22,7 @@ set(SOURCE_FILES
         misc.cpp
         tunnel_client.cpp
         tunnel_server.cpp
+        mgmt.cpp
         my_ev.cpp
 )
 set(CMAKE_CXX_FLAGS "-Wall -Wextra -Wno-unused-variable -Wno-unused-parameter -Wno-missing-field-initializers -O2 -g -fsanitize=address,undefined")
@@ -31,5 +32,6 @@ set(CMAKE_CXX_FLAGS "-Wall -Wextra -Wno-unused-variable -Wno-unused-parameter -W
 add_executable(speederv2 ${SOURCE_FILES})
 target_link_libraries(speederv2 rt)
 target_link_libraries(speederv2 pthread)
+add_executable(speederctl speederctl.cpp)
 include_directories(SYSTEM "libev")
 include_directories(".")

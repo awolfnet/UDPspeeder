@@ -9,6 +9,7 @@
 #define TUNNEL_H_
 
 #include "misc.h"
+#include "mgmt.h"
 
 int tunnel_client_event_loop();
 int tunnel_server_event_loop();

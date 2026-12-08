@@ -139,6 +139,8 @@ developer options:
     --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you
                                           can change fec encode parameters dynamically, check readme.md in repository for
                                           supported commands.
+    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to list and
+                                          disconnect clients at runtime. The socket is created with mode 0600.
     -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax
     -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax
     --decode-buf          <number>        size of buffer of fec decoder,u nit: packet, default: 2000
@@ -200,6 +202,32 @@ echo queue-len 100 > fifo.file
 echo mode 0 > fifo.file
 ```
 可以动态改变fec编码器参数。可以从程序的log里看到command是否发送成功。
+
+#### 客户端管理：`--mgmt-sock` 和 `speederctl`
+在 Linux 服务端上，`--mgmt-sock <path>` 会打开一个本地管理 socket。`speederctl` 和 `speederv2` 一起编译，通过这个 socket 在运行中查看已连接的客户端，或者断开某个客户端：
+```
+./speederv2 -s -l0.0.0.0:4096 -r127.0.0.1:7777 -k "passwd" --mgmt-sock /run/speederv2.sock
+
+./speederctl -S /run/speederv2.sock ping                         # 检查 socket 是否可用
+./speederctl -S /run/speederv2.sock client list                  # 列出所有客户端
+./speederctl -S /run/speederv2.sock client show 203.0.113.7:51820
+./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820
+./speederctl -S /run/speederv2.sock --json client list           # 输出 JSON，供脚本和监控使用
+```
+`client list` 的输出示例：
+```
+ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES
+203.0.113.7:51820  0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M
+192.0.2.44:60001   0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G
+2 clients (max 200)
+```
+- 客户端用地址指定，写法和这里以及日志 `new connection from ...` 里显示的完全一样，IPv6 地址带 `[...]`。
+- `LAST RECV` 是距离收到**客户端**上一个包的时间，`-r` 目标发来的包不算。客户端断掉以后，只要目标服务还在往回发包，它的 session 就一直显得活跃，空闲超时清不掉它；`LAST RECV` 很大就说明是这样的死连接。
+- RX、TX 都是从服务端看：RX 是从客户端收到的，TX 是发给客户端的。统计的是原始包；`client show` 和 JSON 输出里还有线路上实际收发的 FEC 包数。
+- `client kill` 立即释放这个客户端的 FEC 状态、session 和 socket，用来清理死连接。它不会封禁这个地址，客户端如果继续发包，会被当作新客户端重新接入。
+- socket 的权限是 0600，只有运行 `speederv2` 的用户能用。程序退出时会删除它；程序崩溃留下的旧 socket 会在下次启动时被替换。
+- 只支持 Linux。在客户端（`-c`）实例上只有 `ping` 可用，`client` 命令只能在服务端用。
+- `speederctl` 的退出码：0 成功，1 服务端拒绝了命令，2 连接不上，3 用法错误或超时。详见 `speederctl -h`。
 
 ### 以下设置两端必须相同。 
 

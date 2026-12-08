@@ -167,6 +167,16 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         conn_info.addr = addr;
         conn_info.loop = ev_default_loop(0);
         conn_info.local_listen_fd = local_listen_fd;
+        conn_info.first_seen_time = get_current_time();
+        {
+            address_t::storage_t listen_addr_in = {0};
+            socklen_t listen_addr_len = sizeof(address_t::storage_t);
+            if (getsockname(local_listen_fd, (struct sockaddr *)&listen_addr_in, &listen_addr_len) == 0) {
+                conn_info.local_listen_addr.from_sockaddr((struct sockaddr *)&listen_addr_in, listen_addr_len);
+            } else {
+                conn_info.local_listen_addr = local_addr;
+            }
+        }
 
         // u64_t fec_fd64=conn_info.fec_encode_manager.get_timer_fd64();
         // mylog(log_debug,"fec_fd64=%llu\n",fec_fd64);
@@ -197,6 +207,7 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
     conn_info_t &conn_info = conn_manager.find_insert(addr);
 
     conn_info.update_active_time();
+    conn_info.last_recv_time = get_current_time();  // only packets from the client count here
     int out_n;
     char **out_arr;
     int *out_len;
@@ -397,6 +408,8 @@ int tunnel_server_event_loop() {
 
         mylog(log_info, "fifo_file=%s\n", fifo_file);
     }
+
+    mgmt_init(loop);
 
     ev_prepare prepare_watcher;
     ev_init(&prepare_watcher, prepare_cb);

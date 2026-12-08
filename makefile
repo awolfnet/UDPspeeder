@@ -11,16 +11,18 @@ cc_amd64=/toolchains/lede-sdk-17.01.2-x86-64_gcc-5.4.0_musl-1.1.16.Linux-x86_64/
 #cc_bcm2708=/home/wangyu/raspberry/tools/arm-bcm2708/gcc-linaro-arm-linux-gnueabihf-raspbian/bin/arm-linux-gnueabihf-g++ 
 
 
-SOURCES0=main.cpp log.cpp common.cpp lib/fec.cpp lib/rs.cpp crc32/Crc32.cpp packet.cpp delay_manager.cpp fd_manager.cpp connection.cpp fec_manager.cpp misc.cpp tunnel_client.cpp tunnel_server.cpp
+SOURCES0=main.cpp log.cpp common.cpp lib/fec.cpp lib/rs.cpp crc32/Crc32.cpp packet.cpp delay_manager.cpp fd_manager.cpp connection.cpp fec_manager.cpp misc.cpp tunnel_client.cpp tunnel_server.cpp mgmt.cpp
 SOURCES=${SOURCES0} my_ev.cpp -isystem libev 
 NAME=speederv2
+CTL_NAME=speederctl
+CTL_SOURCES=speederctl.cpp
 
 
 FLAGS= -std=c++11   -Wall -Wextra -Wno-unused-variable -Wno-unused-parameter -Wno-missing-field-initializers ${OPT}
 
 TARGETS=amd64 arm mips24kc_be x86  mips24kc_le arm64
 
-TAR=${NAME}_binaries.tar.gz `echo ${TARGETS}|sed -r 's/([^ ]+)/${NAME}_\1/g'` version.txt
+TAR=${NAME}_binaries.tar.gz `echo ${TARGETS}|sed -r 's/([^ ]+)/${NAME}_\1/g'` `echo ${TARGETS}|sed -r 's/([^ ]+)/${CTL_NAME}_\1/g'` version.txt
 
 export STAGING_DIR=/tmp/    #just for suppress warning of staging_dir not define
 
@@ -28,6 +30,7 @@ export STAGING_DIR=/tmp/    #just for suppress warning of staging_dir not define
 all:git_version
 	rm -f ${NAME}
 	${cc_local}   -o ${NAME}          -I. ${SOURCES} ${FLAGS} -lrt -ggdb -static -O2
+	${cc_local}   -o ${CTL_NAME}      ${CTL_SOURCES} ${FLAGS} -static -O2
 
 freebsd:git_version
 	rm -f ${NAME}
@@ -67,9 +70,11 @@ cross_cxx:git_version
 fast: git_version
 	rm -f ${NAME}
 	${cc_local}   -o ${NAME}          -I. ${SOURCES} ${FLAGS} -lrt -ggdb
+	${cc_local}   -o ${CTL_NAME}      ${CTL_SOURCES} ${FLAGS} -ggdb
 debug: git_version
 	rm -f ${NAME}
 	${cc_local}   -o ${NAME}          -I. ${SOURCES} ${FLAGS} -lrt -Wformat-nonliteral -D MY_DEBUG -ggdb
+	${cc_local}   -o ${CTL_NAME}      ${CTL_SOURCES} ${FLAGS} -ggdb
 debug2: git_version
 	rm -f ${NAME}
 	${cc_local}   -o ${NAME}          -I. ${SOURCES} ${FLAGS} -lrt -Wformat-nonliteral -ggdb
@@ -78,20 +83,26 @@ debug2: git_version
 
 mips24kc_be: git_version
 	${cc_mips24kc_be}  -o ${NAME}_$@   -I. ${SOURCES} ${FLAGS} -lrt -lgcc_eh -static -O2
+	${cc_mips24kc_be}   -o ${CTL_NAME}_$@   ${CTL_SOURCES} ${FLAGS} -static -O2
 
 mips24kc_le: git_version
 	${cc_mips24kc_le}  -o ${NAME}_$@   -I. ${SOURCES} ${FLAGS} -lrt -lgcc_eh -static -O2
+	${cc_mips24kc_le}   -o ${CTL_NAME}_$@   ${CTL_SOURCES} ${FLAGS} -static -O2
 
 amd64:git_version
 	${cc_amd64}   -o ${NAME}_$@    -I. ${SOURCES} ${FLAGS} -lrt -static -O2 -lgcc_eh -ggdb
+	${cc_amd64}   -o ${CTL_NAME}_$@   ${CTL_SOURCES} ${FLAGS} -static -O2
 
 x86:git_version          #to build this you need 'g++-multilib' installed 
 	${cc_x86}   -o ${NAME}_$@      -I. ${SOURCES} ${FLAGS} -lrt -static -O2 -lgcc_eh -ggdb
+	${cc_x86}   -o ${CTL_NAME}_$@   ${CTL_SOURCES} ${FLAGS} -static -O2
 arm:git_version
 	${cc_arm}   -o ${NAME}_$@      -I. ${SOURCES} ${FLAGS} -lrt -static -O2 -lgcc_eh
+	${cc_arm}   -o ${CTL_NAME}_$@   ${CTL_SOURCES} ${FLAGS} -static -O2
 
 arm64:git_version
 	${cc_arm64}   -o ${NAME}_$@      -I. ${SOURCES} ${FLAGS} -lrt -static -O2 -lgcc_eh
+	${cc_arm64}   -o ${CTL_NAME}_$@   ${CTL_SOURCES} ${FLAGS} -static -O2
 
 release: ${TARGETS}
 	cp git_version.h version.txt
@@ -119,6 +130,7 @@ release2: ${TARGETS} mingw_cross mingw_cross_wepoll mac_cross
 clean:	
 	rm -f ${TAR}
 	rm -f ${NAME} ${NAME}_cross ${NAME}.exe ${NAME}_wepoll.exe ${NAME}_mac
+	rm -f ${CTL_NAME} ${CTL_NAME}_*
 	rm -f git_version.h
 
 gitversion ?= $(shell git rev-parse HEAD 2>/dev/null)

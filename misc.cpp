@@ -6,6 +6,7 @@
  */
 
 #include "misc.h"
+#include "mgmt.h"
 
 char fifo_file[1000] = "";
 
@@ -580,6 +581,7 @@ void process_arg(int argc, char *argv[]) {
             {"debug-fec-enc", no_argument, 0, 1},
             {"debug-fec-dec", no_argument, 0, 1},
             {"fifo", required_argument, 0, 1},
+            {"mgmt-sock", required_argument, 0, 1},
             //{"sub-net", required_argument, 0, 1},
             {"local-address", required_argument, 0, 1},
             {"remote-address", required_argument, 0, 1},
@@ -824,6 +826,22 @@ void process_arg(int argc, char *argv[]) {
                     sscanf(optarg, "%s", fifo_file);
 
                     mylog(log_info, "fifo_file =%s \n", fifo_file);
+                } else if (strcmp(long_options[option_index].name, "mgmt-sock") == 0) {
+#if defined(__linux__)
+                    if (strlen(optarg) == 0) {
+                        mylog(log_fatal, "--mgmt-sock needs a path\n");
+                        myexit(-1);
+                    }
+                    if (strlen(optarg) > (size_t)mgmt_sock_path_max) {
+                        mylog(log_fatal, "--mgmt-sock path is too long (max %d bytes)\n", mgmt_sock_path_max);
+                        myexit(-1);
+                    }
+                    strcpy(mgmt_sock_file, optarg);
+                    mylog(log_info, "mgmt_sock_file =%s \n", mgmt_sock_file);
+#else
+                    mylog(log_fatal, "--mgmt-sock is only supported on Linux\n");
+                    myexit(-1);
+#endif
                 } else if (strcmp(long_options[option_index].name, "keep-reconnect") == 0) {
                     keep_reconnect = 1;
                     mylog(log_info, "keep_reconnect enabled\n");

@@ -1,9 +1,10 @@
-FROM debian:bookworm-slim
+FROM almalinux:8
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential git gdb ca-certificates\
+RUN dnf install -y dnf-plugins-core \
+    && dnf config-manager --set-enabled powertools \
+    && dnf install -y gcc gcc-c++ make git gdb ca-certificates glibc-static libstdc++-static python3 \
     && git config --system --add safe.directory /src \
-    && rm -rf /var/lib/apt/lists/*
+    && dnf clean all
 
 WORKDIR /src
 

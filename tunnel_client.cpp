@@ -360,6 +360,8 @@ int tunnel_client_event_loop() {
         ev_io_start(loop, &fifo_watcher);
     }
 
+    mgmt_init(loop);
+
     ev_prepare prepare_watcher;
     ev_init(&prepare_watcher, prepare_cb);
     ev_prepare_start(loop, &prepare_watcher);

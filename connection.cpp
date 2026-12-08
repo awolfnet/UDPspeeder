@@ -33,6 +33,7 @@ void server_clear_function(u64_t u64)  // used in conv_manager in server mode.fo
 
 conn_manager_t::conn_manager_t() {
     mp.reserve(10007);
+    clear_it = mp.end();
     last_clear_time = 0;
 }
 int conn_manager_t::exist(address_t addr) {
@@ -75,6 +76,15 @@ conn_info_t &conn_manager_t::find_insert(address_t addr)  // be aware,the addres
 int conn_manager_t::erase(unordered_map<address_t, conn_info_t *>::iterator erase_it) {
     delete (erase_it->second);
     mp.erase(erase_it->first);
+    return 0;
+}
+int conn_manager_t::kill(const address_t &addr) {
+    unordered_map<address_t, conn_info_t *>::iterator it = mp.find(addr);
+    if (it == mp.end()) return -1;
+    if (clear_it == it) clear_it++;  // keep the iterator of clear_inactive0() valid
+    // erase() deletes conn_info_t before removing the map entry; the destructor closes
+    // the sessions' sockets through server_clear_function(), which needs the entry to exist.
+    erase(it);
     return 0;
 }
 int conn_manager_t::clear_inactive() {
