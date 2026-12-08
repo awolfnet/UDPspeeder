@@ -25,6 +25,8 @@ static void print_help() {
     printf("usage:\n");
     printf("    run as client: ./this_program -c -l local_listen_ip:local_port -r server_ip:server_port  [options]\n");
     printf("    run as server: ./this_program -s -l server_listen_ip:server_port -r remote_ip:remote_port  [options]\n");
+    printf("    run as server: ./this_program -s --listen-address ip [--listen-address ip ...] --listen-port port|from-to\n");
+    printf("                   [--listen-port port|from-to ...] -r remote_ip:remote_port  [options]\n");
     printf("\n");
     printf("common options, must be same on both sides:\n");
     printf("    -k,--key              <string>        key for simple xor encryption. if not set, xor is disabled\n");
@@ -33,6 +35,12 @@ static void print_help() {
     printf("    -f,--fec              x:y             forward error correction, send y redundant packets for every x packets\n");
     printf("    --timeout             <number>        how long could a packet be held in queue before doing fec, unit: ms, default: 8ms\n");
     printf("    --report              <number>        turn on send/recv report, and set a period for reporting, unit: s\n");
+    printf("    --listen-address      <ip>            server only. local IPv4/IPv6 address to listen on, no port, no brackets.\n");
+    printf("                                          can be given multiple times. must be used with --listen-port.\n");
+    printf("    --listen-port         <port|from-to>  server only. local UDP port or inclusive range (e.g. 5000-5007) to listen on.\n");
+    printf("                                          can be given multiple times. must be used with --listen-address.\n");
+    printf("                                          the server listens on every address x port combination (max %d);\n", max_listen_addr_num);
+    printf("                                          when both options are given, -l is optional and ignored.\n");
 
     printf("advanced options:\n");
     printf("    --mode                <number>        fec-mode,available values: 0,1; mode 0(default) costs less bandwidth,no mtu problem.\n");
