@@ -470,7 +470,18 @@ int fec_decode_manager_t::re_init()
         return 0;
 }*/
 
-int fec_decode_manager_t::input(char *s, int len) {
+// discard counting for fec_decode_manager_t::input(). does nothing when st is null.
+static inline void add_fec_drop(fec_drop_stat_t *st, u64_t fec_drop_stat_t::*field, long n) {
+    if (st != 0 && n > 0) st->*field += (u64_t)n;
+}
+// counts the undelivered packets of a group once. 'exclude' packets of group_mp are already counted elsewhere.
+static inline void count_group_loss(fec_drop_stat_t *st, u64_t fec_drop_stat_t::*field, fec_group_t &g, int exclude) {
+    if (g.counted) return;
+    g.counted = 1;
+    add_fec_drop(st, field, (long)g.group_mp.size() - exclude - g.fast_sent);
+}
+
+int fec_decode_manager_t::input(char *s, int len, fec_drop_stat_t *drop_stat) {
     assert(s != 0);
     assert(len + 100 < buf_len);  // guaranteed by upper level
 
@@ -478,6 +489,7 @@ int fec_decode_manager_t::input(char *s, int len) {
     int tmp_header_len = sizeof(u32_t) + sizeof(char) * 4;
     if (len < tmp_header_len) {
         mylog(log_warn, "len =%d\n", len);
+        add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
         return -1;
     }
     u32_t seq = read_u32(s + tmp_idx);
@@ -492,40 +504,52 @@ int fec_decode_manager_t::input(char *s, int len) {
 
     if (len < 0) {
         mylog(log_warn, "len<0\n");
+        add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
         return -1;
     }
 
     if (type == 1) {
         if (len < (int)sizeof(u16_t)) {
             mylog(log_warn, "type==1&&len<2\n");
+            add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
             return -1;
         }
         if (data_num == 0 && (int)(read_u16(s + tmp_idx) + sizeof(u16_t)) != len) {
             mylog(log_warn, "inner_index<data_num&&read_u16(s+tmp_idx)+sizeof(u16_t)!=len    %d %d\n", (int)(read_u16(s + tmp_idx) + sizeof(u16_t)), len);
+            add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
             return -1;
         }
     }
 
     if (type == 0 && data_num == 0) {
         mylog(log_warn, "unexpected type==0&&data_num==0\n");
+        add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
         return -1;
     }
     if (data_num + redundant_num >= max_fec_packet_num) {
         mylog(log_warn, "data_num+redundant_num>=max_fec_packet_num\n");
+        add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
         return -1;
     }
     if (!anti_replay.is_valid(seq)) {
         mylog(log_trace, "!anti_replay.is_valid(seq) ,seq =%u\n", seq);
+        // late if the decoder still knows the group, otherwise a replay. find(), not [], to leave mp unchanged
+        if (mp.find(seq) != mp.end())
+            add_fec_drop(drop_stat, &fec_drop_stat_t::late, 1);
+        else
+            add_fec_drop(drop_stat, &fec_drop_stat_t::replay, 1);
         return 0;
     }
 
     if (mp[seq].fec_done != 0) {
         mylog(log_debug, "fec already done, ignore, seq=%u\n", seq);
+        add_fec_drop(drop_stat, &fec_drop_stat_t::late, 1);
         return -1;
     }
 
     if (mp[seq].group_mp.find(inner_index) != mp[seq].group_mp.end()) {
         mylog(log_debug, "dup fec index\n");  // duplicate can happen on  a normal network, so its just log_debug
+        add_fec_drop(drop_stat, &fec_drop_stat_t::duplicate, 1);
         return -1;
     }
 
@@ -534,6 +558,7 @@ int fec_decode_manager_t::input(char *s, int len) {
     else {
         if (mp[seq].type != type) {
             mylog(log_warn, "type mismatch\n");
+            add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
             return -1;
         }
     }
@@ -548,6 +573,7 @@ int fec_decode_manager_t::input(char *s, int len) {
         } else {
             if (mp[seq].data_num != data_num || mp[seq].redundant_num != redundant_num || mp[seq].len != len) {
                 mylog(log_warn, "unexpected mp[seq].data_num!=data_num||mp[seq].redundant_num!=redundant_num||mp[seq].len!=len\n");
+                add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
                 return -1;
             }
         }
@@ -571,10 +597,12 @@ int fec_decode_manager_t::input(char *s, int len) {
                 else
                     mylog(log_trace, "[dec][failed]seq=%08x x=%d y=%d cnt=%d\n", tmp_seq, x, y, cnt);
             }
+            count_group_loss(drop_stat, &fec_drop_stat_t::incomplete, tmp_it->second, 0);  // no-op if decoded or counted
             mp.erase(tmp_it);
         }
         if (tmp_seq == seq) {
             mylog(log_warn, "unexpected tmp_seq==seq ,seq=%d\n", seq);
+            add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
             return -1;
         }
     }
@@ -599,6 +627,9 @@ int fec_decode_manager_t::input(char *s, int len) {
         // assert((int)inner_mp.size()<=data_num);
         if ((int)inner_mp.size() > data_num) {
             mylog(log_warn, "inner_mp.size()>data_num\n");
+            // the current packet is already in inner_mp: count it as malformed, the rest of the group as lost
+            add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
+            count_group_loss(drop_stat, &fec_drop_stat_t::decode_failed, mp[seq], 1);
             anti_replay.set_invalid(seq);
             goto end;
         }
@@ -608,6 +639,8 @@ int fec_decode_manager_t::input(char *s, int len) {
         if (mp[seq].data_num != -1) {
             if ((int)inner_mp.size() > mp[seq].data_num + 1) {
                 mylog(log_warn, "inner_mp.size()>data_num+1\n");
+                add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
+                count_group_loss(drop_stat, &fec_drop_stat_t::decode_failed, mp[seq], 1);
                 anti_replay.set_invalid(seq);
                 goto end;
             }
@@ -649,11 +682,13 @@ int fec_decode_manager_t::input(char *s, int len) {
             if (blob_decode.output(output_n, output_s_arr, output_len_arr) != 0) {
                 mylog(log_warn, "blob_decode failed\n");
                 // ready_for_output=0;
+                count_group_loss(drop_stat, &fec_drop_stat_t::decode_failed, mp[seq], 0);
                 anti_replay.set_invalid(seq);
                 goto end;
             }
             assert(ready_for_output == 0);
             ready_for_output = 1;
+            mp[seq].counted = 1;  // delivered
             anti_replay.set_invalid(seq);
         } else  // type==1
         {
@@ -694,6 +729,7 @@ int fec_decode_manager_t::input(char *s, int len) {
             if (data_check_ok == 0) {
                 // ready_for_output=0;
                 mylog(log_warn, "data_check_ok==0\n");
+                count_group_loss(drop_stat, &fec_drop_stat_t::decode_failed, mp[seq], 0);
                 anti_replay.set_invalid(seq);
                 goto end;
             }
@@ -753,9 +789,11 @@ int fec_decode_manager_t::input(char *s, int len) {
                 output_len_arr = output_len_arr_buf;
                 assert(ready_for_output == 0);
                 ready_for_output = 1;
+                mp[seq].counted = 1;  // delivered
             } else {
                 // fec_not_ok:
                 ready_for_output = 0;
+                count_group_loss(drop_stat, &fec_drop_stat_t::decode_failed, mp[seq], 0);
             }
             anti_replay.set_invalid(seq);
         }   // end of type==1
@@ -776,6 +814,7 @@ int fec_decode_manager_t::input(char *s, int len) {
                 output_len_arr = output_len_arr_buf;
 
                 ready_for_output = 1;
+                mp[seq].fast_sent++;
             }
         }
     }

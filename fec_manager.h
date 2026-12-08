@@ -373,12 +373,26 @@ struct fec_data_t {
     char buf[buf_len];
     int len;
 };
+// packets discarded by fec_decode_manager_t::input(), by reason. see userstory/server-status-query.md
+struct fec_drop_stat_t {
+    u64_t late;           // group already decoded or discarded, still known to the decoder (normal with redundancy)
+    u64_t replay;         // rejected by the anti-replay window, group no longer known
+    u64_t duplicate;      // same index of the same group again
+    u64_t malformed;      // invalid header or group parameters
+    u64_t decode_failed;  // undelivered packets of a group whose decoding failed
+    u64_t incomplete;     // undelivered packets of a group discarded before it could be decoded
+    fec_drop_stat_t() {
+        memset(this, 0, sizeof(*this));
+    }
+};
 struct fec_group_t {
     int type = -1;
     int data_num = -1;
     int redundant_num = -1;
     int len = -1;
     int fec_done = 0;
+    int fast_sent = 0;  // data packets already delivered by decode_fast_send
+    int counted = 0;    // 1 once the group was delivered by decoding or its loss was counted in fec_drop_stat_t
     // int data_counter=0;
     map<int, int> group_mp;
 };
@@ -430,7 +444,8 @@ class fec_decode_manager_t : not_copy_able_t {
     }
 
     // int re_init();
-    int input(char *s, int len);
+    // drop_stat: optional, counts discarded packets by reason (server only)
+    int input(char *s, int len, fec_drop_stat_t *drop_stat = 0);
     int output(int &n, char **&s_arr, int *&len_arr);
 };
 

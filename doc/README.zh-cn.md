@@ -139,8 +139,8 @@ developer options:
     --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you
                                           can change fec encode parameters dynamically, check readme.md in repository for
                                           supported commands.
-    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to list and
-                                          disconnect clients at runtime. The socket is created with mode 0600.
+    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show status,
+                                          and list and disconnect clients at runtime. The socket is created with mode 0600.
     -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax
     -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax
     --decode-buf          <number>        size of buffer of fec decoder,u nit: packet, default: 2000
@@ -204,15 +204,17 @@ echo mode 0 > fifo.file
 可以动态改变fec编码器参数。可以从程序的log里看到command是否发送成功。
 
 #### 客户端管理：`--mgmt-sock` 和 `speederctl`
-在 Linux 服务端上，`--mgmt-sock <path>` 会打开一个本地管理 socket。`speederctl` 和 `speederv2` 一起编译，通过这个 socket 在运行中查看已连接的客户端，或者断开某个客户端：
+在 Linux 服务端上，`--mgmt-sock <path>` 会打开一个本地管理 socket。`speederctl` 和 `speederv2` 一起编译，通过这个 socket 在运行中查看服务状态和已连接的客户端，或者断开某个客户端：
 ```
 ./speederv2 -s -l0.0.0.0:4096 -r127.0.0.1:7777 -k "passwd" --mgmt-sock /run/speederv2.sock
 
 ./speederctl -S /run/speederv2.sock ping                         # 检查 socket 是否可用
+./speederctl -S /run/speederv2.sock status                       # 版本、运行时间、每个监听地址的流量
 ./speederctl -S /run/speederv2.sock client list                  # 列出所有客户端
 ./speederctl -S /run/speederv2.sock client show 203.0.113.7:51820
 ./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820
 ./speederctl -S /run/speederv2.sock --json client list           # 输出 JSON，供脚本和监控使用
+./speederctl --version                                           # speederctl 自己的版本
 ```
 `client list` 的输出示例：
 ```
@@ -226,8 +228,30 @@ ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BY
 - RX、TX 都是从服务端看：RX 是从客户端收到的，TX 是发给客户端的。统计的是原始包；`client show` 和 JSON 输出里还有线路上实际收发的 FEC 包数。
 - `client kill` 立即释放这个客户端的 FEC 状态、session 和 socket，用来清理死连接。它不会封禁这个地址，客户端如果继续发包，会被当作新客户端重新接入。
 - socket 的权限是 0600，只有运行 `speederv2` 的用户能用。程序退出时会删除它；程序崩溃留下的旧 socket 会在下次启动时被替换。
-- 只支持 Linux。在客户端（`-c`）实例上只有 `ping` 可用，`client` 命令只能在服务端用。
+- 只支持 Linux。在客户端（`-c`）实例上只有 `ping` 可用，`status` 和 `client` 命令只能在服务端用。
 - `speederctl` 的退出码：0 成功，1 服务端拒绝了命令，2 连接不上，3 用法错误或超时。详见 `speederctl -h`。
+
+`status` 的输出示例：
+```
+version  a522d4d6f1
+started  2026-12-06 09:14:02 +0800
+uptime   2d05h
+clients  3 (max 200)
+
+LISTEN               CLIENTS  RX PKT   RX BYTES  RX FEC PKT  RX FEC BYTES  TX PKT   TX BYTES  TX FEC PKT  TX FEC BYTES  DROP   FEC LATE  FEC DROP
+192.168.0.1:4096     2        1208866  1.1G      1405230     1.3G          1185432  982M      1380119     1.1G          12     452110    31
+192.168.0.1:5000     1        3402117  2.9G      3980021     3.6G          3519004  3.4G      4102230     4.1G          0      1120387   20457
+192.168.0.1:5001     0        0        0B        0           0B            0        0B        0           0B            0      0         0
+TOTAL                3        4610983  4.0G      5385251     4.9G          4704436  4.3G      5482349     5.2G          12     1572497   20488
+
+ctl version a522d4d6f1
+```
+- 每个监听地址（IP:端口）一行，顺序和启动时一致。计数从服务端启动开始累计，客户端被移除后也不会清零，这一点和 `client list` 不同。
+- `version` 是服务端的 git commit，`ctl version` 是 `speederctl` 的，两者可能不同。
+- `DROP`：接收时丢弃的包：超过最大包长、没通过 key/校验检查（`-k` 不对或垃圾包），或者客户端数已满时新客户端发来的包。
+- `FEC LATE`：所在 FEC 分组已经解码完成后才到达的冗余包。开启 FEC 时这是正常现象，冗余越多越大。
+- `FEC DROP`：FEC 解码器丢弃的其它包：防重放窗口内的重放包、重复包、FEC 头格式错误的包，以及无法解码或没收齐的分组里的包。这个值持续增长说明有问题，例如丢包超过了冗余能覆盖的程度。
+- `--json status` 在 `drop` 和 `fec_drop` 下分别给出每种原因，数值都是原始数字，方便脚本处理。
 
 ### 以下设置两端必须相同。 
 

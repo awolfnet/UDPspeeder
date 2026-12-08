@@ -19,9 +19,25 @@ struct listen_sock_t {
     int fd;
     address_t addr;  // bound address, read once at startup
     ev_io watcher;
+    listen_stat_t stat;  // counters for speederctl status; clients point here through conn_info_t::listen_stat
 };
-// sized once before any watcher is started, never resized afterwards, so watcher addresses stay valid
+// sized once before any watcher is started, never resized afterwards, so watcher and stat addresses stay valid
 static std::vector<listen_sock_t> listen_socks;
+
+static time_t server_start_wall = 0;  // wall-clock start time, for display
+static u64_t server_start_ms = 0;     // get_current_time() at start (monotonic), for the uptime
+
+void get_server_status(std::vector<listen_info_t> &listen, time_t &start_wall, u64_t &start_ms) {
+    listen.clear();
+    for (size_t i = 0; i < listen_socks.size(); i++) {
+        listen_info_t li;
+        li.addr = listen_socks[i].addr;
+        li.stat = &listen_socks[i].stat;
+        listen.push_back(li);
+    }
+    start_wall = server_start_wall;
+    start_ms = server_start_ms;
+}
 
 // make sure the open file limit leaves room for all listen sockets; raise the soft limit if needed
 static void check_fd_limit_for_listen(size_t listen_num) {
@@ -178,6 +194,7 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
 
     if (data_len == max_data_len + 1) {
         mylog(log_warn, "huge packet, data_len > %d, packet truncated, dropped\n", max_data_len);
+        ls->stat.drop_oversize++;
         return;
     }
 
@@ -193,12 +210,14 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
 
     if (de_cook(data, data_len) != 0) {
         mylog(log_debug, "de_cook error");
+        ls->stat.drop_invalid++;
         return;
     }
 
     if (!conn_manager.exist(addr)) {
         if (conn_manager.mp.size() >= max_conn_num) {
             mylog(log_warn, "new connection %s ignored bc max_conn_num exceed\n", addr.get_str());
+            ls->stat.drop_conn_limit++;
             return;
         }
 
@@ -208,6 +227,7 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         conn_info.loop = ev_default_loop(0);
         conn_info.local_listen_fd = local_listen_fd;
         conn_info.local_listen_addr = ls->addr;
+        conn_info.listen_stat = &ls->stat;
         conn_info.first_seen_time = get_current_time();
 
         // u64_t fec_fd64=conn_info.fec_encode_manager.get_timer_fd64();
@@ -246,6 +266,7 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         mylog(log_debug, "client %s moved from listen %s to %s\n", addr.get_str(), old_listen, new_listen);
         conn_info.local_listen_fd = local_listen_fd;
         conn_info.local_listen_addr = ls->addr;
+        conn_info.listen_stat = &ls->stat;
     }
 
     conn_info.update_active_time();
@@ -378,6 +399,9 @@ int tunnel_server_event_loop() {
     int yes = 1;
     // int epoll_fd;
     // int remote_fd;
+
+    server_start_wall = time(0);
+    server_start_ms = get_current_time();
 
     assert(!listen_addr_list.empty());
     if (listen_addr_from_options) {

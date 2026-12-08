@@ -15,6 +15,7 @@
 #include "log.h"
 #include "connection.h"
 #include "misc.h"
+#include "tunnel.h"
 
 char mgmt_sock_file[mgmt_sock_path_max + 1] = "";
 
@@ -167,6 +168,12 @@ static client_info_t get_client_info(const address_t &addr, conn_info_t &c, u64_
     return i;
 }
 
+// {"pkt":..,"byte":..,"fec_pkt":..,"fec_byte":..}, the shape used by client and status replies
+static std::string traffic_json(u64_t pkt, u64_t byte, u64_t fec_pkt, u64_t fec_byte) {
+    return "{\"pkt\":" + json_u64(pkt) + ",\"byte\":" + json_u64(byte) +
+           ",\"fec_pkt\":" + json_u64(fec_pkt) + ",\"fec_byte\":" + json_u64(fec_byte) + "}";
+}
+
 static std::string client_json(const client_info_t &i) {
     std::string r = "{";
     r += "\"addr\":" + json_str(i.addr);
@@ -175,10 +182,8 @@ static std::string client_json(const client_info_t &i) {
     r += ",\"recv_idle_ms\":" + json_u64(i.recv_idle_ms);
     r += ",\"idle_ms\":" + json_u64(i.idle_ms);
     r += ",\"sessions\":" + json_u64(i.sessions);
-    r += ",\"rx\":{\"pkt\":" + json_u64(i.rx_pkt) + ",\"byte\":" + json_u64(i.rx_byte) +
-         ",\"fec_pkt\":" + json_u64(i.rx_fec_pkt) + ",\"fec_byte\":" + json_u64(i.rx_fec_byte) + "}";
-    r += ",\"tx\":{\"pkt\":" + json_u64(i.tx_pkt) + ",\"byte\":" + json_u64(i.tx_byte) +
-         ",\"fec_pkt\":" + json_u64(i.tx_fec_pkt) + ",\"fec_byte\":" + json_u64(i.tx_fec_byte) + "}";
+    r += ",\"rx\":" + traffic_json(i.rx_pkt, i.rx_byte, i.rx_fec_pkt, i.rx_fec_byte);
+    r += ",\"tx\":" + traffic_json(i.tx_pkt, i.tx_byte, i.tx_fec_pkt, i.tx_fec_byte);
     r += "}";
     return r;
 }
@@ -273,6 +278,133 @@ static std::string cmd_client_kill(bool json, const std::string &addr_str) {
     return reply_ok("killed " + i.addr + "\n");
 }
 
+//------------------------------------------------------------------------------
+// status
+
+static void add_inner_stat(inner_stat_t &a, const inner_stat_t &b) {
+    a.input_packet_num += b.input_packet_num;
+    a.input_packet_size += b.input_packet_size;
+    a.output_packet_num += b.output_packet_num;
+    a.output_packet_size += b.output_packet_size;
+}
+
+static void add_listen_stat(listen_stat_t &a, const listen_stat_t &b) {
+    add_inner_stat(a.fec_to_normal, b.fec_to_normal);
+    add_inner_stat(a.normal_to_fec, b.normal_to_fec);
+    a.drop_oversize += b.drop_oversize;
+    a.drop_invalid += b.drop_invalid;
+    a.drop_conn_limit += b.drop_conn_limit;
+    a.fec_drop.late += b.fec_drop.late;
+    a.fec_drop.replay += b.fec_drop.replay;
+    a.fec_drop.duplicate += b.fec_drop.duplicate;
+    a.fec_drop.malformed += b.fec_drop.malformed;
+    a.fec_drop.decode_failed += b.fec_drop.decode_failed;
+    a.fec_drop.incomplete += b.fec_drop.incomplete;
+}
+
+static u64_t drop_sum(const listen_stat_t &s) {
+    return s.drop_oversize + s.drop_invalid + s.drop_conn_limit;
+}
+
+// all FEC decoder discards except late packets, which are normal with redundancy
+static u64_t fec_drop_sum(const listen_stat_t &s) {
+    const fec_drop_stat_t &f = s.fec_drop;
+    return f.replay + f.duplicate + f.malformed + f.decode_failed + f.incomplete;
+}
+
+// "clients", "rx", "tx", "drop" and "fec_drop" of one listen row or of the total
+static std::string listen_stat_json(u64_t clients, const listen_stat_t &s) {
+    const inner_stat_t &rx = s.fec_to_normal;
+    const inner_stat_t &tx = s.normal_to_fec;
+    const fec_drop_stat_t &f = s.fec_drop;
+    std::string r = "\"clients\":" + json_u64(clients);
+    r += ",\"rx\":" + traffic_json(rx.output_packet_num, rx.output_packet_size, rx.input_packet_num, rx.input_packet_size);
+    r += ",\"tx\":" + traffic_json(tx.input_packet_num, tx.input_packet_size, tx.output_packet_num, tx.output_packet_size);
+    r += ",\"drop\":{\"oversize\":" + json_u64(s.drop_oversize) + ",\"invalid\":" + json_u64(s.drop_invalid) +
+         ",\"conn_limit\":" + json_u64(s.drop_conn_limit) + "}";
+    r += ",\"fec_drop\":{\"late\":" + json_u64(f.late) + ",\"replay\":" + json_u64(f.replay) +
+         ",\"duplicate\":" + json_u64(f.duplicate) + ",\"malformed\":" + json_u64(f.malformed) +
+         ",\"decode_failed\":" + json_u64(f.decode_failed) + ",\"incomplete\":" + json_u64(f.incomplete) + "}";
+    return r;
+}
+
+static vector<string> listen_stat_row(const std::string &name, u64_t clients, const listen_stat_t &s) {
+    const inner_stat_t &rx = s.fec_to_normal;
+    const inner_stat_t &tx = s.normal_to_fec;
+    return {name, json_u64(clients),
+            json_u64(rx.output_packet_num), fmt_bytes(rx.output_packet_size), json_u64(rx.input_packet_num), fmt_bytes(rx.input_packet_size),
+            json_u64(tx.input_packet_num), fmt_bytes(tx.input_packet_size), json_u64(tx.output_packet_num), fmt_bytes(tx.output_packet_size),
+            json_u64(drop_sum(s)), json_u64(s.fec_drop.late), json_u64(fec_drop_sum(s))};
+}
+
+static std::string version_full() {
+    return gitversion[0] ? std::string(gitversion) : std::string("unknown");
+}
+
+static std::string version_short() {
+    return gitversion[0] ? std::string(gitversion).substr(0, 10) : std::string("unknown");
+}
+
+static std::string cmd_status(bool json) {
+    vector<listen_info_t> listen;
+    time_t start_wall;
+    u64_t start_ms;
+    get_server_status(listen, start_wall, start_ms);
+    u64_t uptime_ms = elapsed(get_current_time(), start_ms);
+
+    // clients per listen socket, matched by the counters they point to
+    unordered_map<const listen_stat_t *, u64_t> clients_of;
+    for (auto it = conn_manager.mp.begin(); it != conn_manager.mp.end(); it++) {
+        clients_of[it->second->listen_stat]++;
+    }
+
+    listen_stat_t total;
+    u64_t total_clients = 0;
+    vector<u64_t> clients(listen.size());
+    for (size_t k = 0; k < listen.size(); k++) {
+        auto it = clients_of.find(listen[k].stat);
+        clients[k] = it == clients_of.end() ? 0 : it->second;
+        total_clients += clients[k];
+        add_listen_stat(total, *listen[k].stat);
+    }
+
+    if (json) {
+        std::string r = "{\"version\":" + json_str(version_full());
+        r += ",\"start_time\":" + json_u64((u64_t)start_wall);
+        r += ",\"uptime_ms\":" + json_u64(uptime_ms);
+        r += ",\"clients\":{\"count\":" + json_u64(conn_manager.mp.size()) + ",\"max\":" + json_u64(max_conn_num) + "}";
+        r += ",\"listen\":[";
+        for (size_t k = 0; k < listen.size(); k++) {
+            if (k) r += ",";
+            r += "{\"addr\":" + json_str(addr_to_string(listen[k].addr)) + "," + listen_stat_json(clients[k], *listen[k].stat) + "}";
+        }
+        r += "],\"total\":{" + listen_stat_json(total_clients, total) + "}}\n";
+        return reply_ok(r);
+    }
+
+    char started[64] = "unknown";
+    struct tm tm_buf;
+    if (start_wall != 0 && localtime_r(&start_wall, &tm_buf) != 0) {
+        strftime(started, sizeof(started), "%Y-%m-%d %H:%M:%S %z", &tm_buf);
+    }
+
+    vector<vector<string> > head;
+    head.push_back({"version", version_short()});
+    head.push_back({"started", started});
+    head.push_back({"uptime", fmt_duration(uptime_ms)});
+    head.push_back({"clients", str_printf("%d (max %d)", (int)conn_manager.mp.size(), max_conn_num)});
+
+    vector<vector<string> > rows;
+    rows.push_back({"LISTEN", "CLIENTS", "RX PKT", "RX BYTES", "RX FEC PKT", "RX FEC BYTES",
+                    "TX PKT", "TX BYTES", "TX FEC PKT", "TX FEC BYTES", "DROP", "FEC LATE", "FEC DROP"});
+    for (size_t k = 0; k < listen.size(); k++) {
+        rows.push_back(listen_stat_row(addr_to_string(listen[k].addr), clients[k], *listen[k].stat));
+    }
+    rows.push_back(listen_stat_row("TOTAL", total_clients, total));
+
+    return reply_ok(fmt_table(head) + "\n" + fmt_table(rows));
+}
+
 static std::string handle_request(std::string line) {
     if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
     vector<string> v = string_to_vec(line.c_str(), " \t");
@@ -289,6 +421,12 @@ static std::string handle_request(std::string line) {
     if (cmd == "ping") {
         if (v.size() != 2) return reply_err("usage: ping");
         return reply_ok(json ? "{}\n" : "");
+    }
+
+    if (cmd == "status") {
+        if (program_mode != server_mode) return reply_err("status is only available in server mode");
+        if (v.size() != 2) return reply_err("usage: status");
+        return cmd_status(json);
     }
 
     if (cmd == "client") {

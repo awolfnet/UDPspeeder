@@ -216,6 +216,19 @@ struct stat_t {
     }
 };
 
+// counters of one server listen socket, from process start. see userstory/server-status-query.md
+struct listen_stat_t {
+    inner_stat_t fec_to_normal;  // RX: input = FEC packets, output = original packets
+    inner_stat_t normal_to_fec;  // TX: input = original packets, output = FEC packets
+    u64_t drop_oversize;         // dropped by local_listen_cb, by reason
+    u64_t drop_invalid;
+    u64_t drop_conn_limit;
+    fec_drop_stat_t fec_drop;  // discarded by the FEC decoder, by reason
+    listen_stat_t() {
+        memset(this, 0, sizeof(*this));
+    }
+};
+
 struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for client ,there is only one connection,for server there can be thousand of connection since server can
 // handle multiple clients
 {
@@ -254,6 +267,7 @@ struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for cl
     struct ev_loop *loop = 0;
     int local_listen_fd;
     address_t local_listen_addr;  // server only: the listen address this client's packets arrive on
+    listen_stat_t *listen_stat = 0;  // server only: counters of the current listen socket, set with local_listen_fd
 
     int remote_fd;       // only used for client
     fd64_t remote_fd64;  // only used for client

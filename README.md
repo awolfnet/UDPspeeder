@@ -154,8 +154,8 @@ developer options:
     --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you
                                           can change fec encode parameters dynamically, check readme.md in repository for
                                           supported commands.
-    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to list and
-                                          disconnect clients at runtime. The socket is created with mode 0600.
+    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show status,
+                                          and list and disconnect clients at runtime. The socket is created with mode 0600.
     -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax
     -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax
     --decode-buf          <number>        size of buffer of fec decoder,u nit: packet, default: 2000
@@ -182,15 +182,17 @@ echo mode 0 > fifo.file
 ```
 
 #### Client management: `--mgmt-sock` and `speederctl`
-On a Linux server, `--mgmt-sock <path>` opens a local management socket. The `speederctl` tool, built together with `speederv2`, uses it to show connected clients and to disconnect them at runtime:
+On a Linux server, `--mgmt-sock <path>` opens a local management socket. The `speederctl` tool, built together with `speederv2`, uses it to show the server status and connected clients, and to disconnect clients at runtime:
 ```
 ./speederv2 -s -l0.0.0.0:4096 -r127.0.0.1:7777 -k "passwd" --mgmt-sock /run/speederv2.sock
 
 ./speederctl -S /run/speederv2.sock ping                         # check that the socket is reachable
+./speederctl -S /run/speederv2.sock status                       # version, uptime, traffic per listen address
 ./speederctl -S /run/speederv2.sock client list                  # list all clients
 ./speederctl -S /run/speederv2.sock client show 203.0.113.7:51820
 ./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820
 ./speederctl -S /run/speederv2.sock --json client list           # JSON for scripts and monitoring
+./speederctl --version                                           # version of speederctl itself
 ```
 Example of `client list`:
 ```
@@ -204,8 +206,30 @@ ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BY
 - RX and TX are seen from the server: RX is received from the client, TX is sent to it. They count original packets; `client show` and the JSON output also show the FEC packets on the wire.
 - `client kill` frees the client's FEC state, sessions and sockets at once. It is meant for cleaning up dead connections: the address is not blocked, and if the client keeps sending it is accepted again as a new client.
 - The socket is created with mode 0600, so only the user running `speederv2` can use it. It is removed on exit; a stale socket left by a crash is replaced at the next start.
-- Only Linux is supported. Only `ping` works on a client (`-c`) instance; `client` commands are server only.
+- Only Linux is supported. Only `ping` works on a client (`-c`) instance; `status` and `client` commands are server only.
 - `speederctl` exit status: 0 success, 1 the server rejected the command, 2 cannot connect, 3 usage error or timeout. See `speederctl -h`.
+
+Example of `status`:
+```
+version  a522d4d6f1
+started  2026-12-06 09:14:02 +0800
+uptime   2d05h
+clients  3 (max 200)
+
+LISTEN               CLIENTS  RX PKT   RX BYTES  RX FEC PKT  RX FEC BYTES  TX PKT   TX BYTES  TX FEC PKT  TX FEC BYTES  DROP   FEC LATE  FEC DROP
+192.168.0.1:4096     2        1208866  1.1G      1405230     1.3G          1185432  982M      1380119     1.1G          12     452110    31
+192.168.0.1:5000     1        3402117  2.9G      3980021     3.6G          3519004  3.4G      4102230     4.1G          0      1120387   20457
+192.168.0.1:5001     0        0        0B        0           0B            0        0B        0           0B            0      0         0
+TOTAL                3        4610983  4.0G      5385251     4.9G          4704436  4.3G      5482349     5.2G          12     1572497   20488
+
+ctl version a522d4d6f1
+```
+- One row per listen address (IP:port), in startup order. The counters start when the server starts and are kept after clients are removed, unlike those of `client list`.
+- `version` is the git commit of the server, `ctl version` the one of `speederctl`; they may differ.
+- `DROP`: packets dropped on receive: larger than the maximum packet size, failing the key/checksum check (wrong `-k`, garbage), or from a new client when the client limit is reached.
+- `FEC LATE`: redundant packets that arrived after their FEC group was already decoded. This is normal with FEC and grows with the redundancy.
+- `FEC DROP`: other packets the FEC decoder discarded: replays inside the anti-replay window, duplicates, malformed FEC headers, and packets of groups that could not be decoded or were incomplete. A growing value points to a problem, for example more loss than the redundancy covers.
+- `--json status` gives every reason separately, under `drop` and `fec_drop`, and raw numbers for scripts.
 
 
 # wiki

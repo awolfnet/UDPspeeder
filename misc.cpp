@@ -66,6 +66,24 @@ int persist_tun = 0;
 
 char rs_par_str[rs_str_len] = "20:10";
 
+// update a per-client counter and, on the server, the same counter of the client's current listen socket
+static inline void stat_add_input(inner_stat_t &a, inner_stat_t *b, int len) {
+    a.input_packet_num++;
+    a.input_packet_size += len;
+    if (b) {
+        b->input_packet_num++;
+        b->input_packet_size += len;
+    }
+}
+static inline void stat_add_output(inner_stat_t &a, inner_stat_t *b, int len) {
+    a.output_packet_num++;
+    a.output_packet_size += len;
+    if (b) {
+        b->output_packet_num++;
+        b->output_packet_size += len;
+    }
+}
+
 int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay) {
     static my_time_t out_delay_buf[max_fec_packet_num + 100] = {0};
     // static int out_len_buf[max_fec_packet_num+100]={0};
@@ -73,16 +91,15 @@ int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, 
     out_delay = out_delay_buf;
     // out_len=out_len_buf;
     inner_stat_t &inner_stat = conn_info.stat.normal_to_fec;
+    inner_stat_t *listen_stat = conn_info.listen_stat ? &conn_info.listen_stat->normal_to_fec : 0;
     if (disable_fec) {
         if (data == 0) {
             out_n = 0;
             return 0;
         }
         // assert(data!=0);
-        inner_stat.input_packet_num++;
-        inner_stat.input_packet_size += len;
-        inner_stat.output_packet_num++;
-        inner_stat.output_packet_size += len;
+        stat_add_input(inner_stat, listen_stat, len);
+        stat_add_output(inner_stat, listen_stat, len);
 
         out_n = 1;
         static char *data_static;
@@ -95,8 +112,7 @@ int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, 
 
     } else {
         if (data != 0) {
-            inner_stat.input_packet_num++;
-            inner_stat.input_packet_size += len;
+            stat_add_input(inner_stat, listen_stat, len);
         }
         // counter++;
 
@@ -143,8 +159,7 @@ int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, 
             log_bare(log_trace, "seq= %u ", read_u32(out_arr[0]));
         }
         for (int i = 0; i < out_n; i++) {
-            inner_stat.output_packet_num++;
-            inner_stat.output_packet_size += out_len[i];
+            stat_add_output(inner_stat, listen_stat, out_len[i]);
 
             log_bare(log_trace, "%d ", out_len[i]);
         }
@@ -166,12 +181,11 @@ int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, 
     static my_time_t out_delay_buf[max_blob_packet_num + 100] = {0};
     out_delay = out_delay_buf;
     inner_stat_t &inner_stat = conn_info.stat.fec_to_normal;
+    inner_stat_t *listen_stat = conn_info.listen_stat ? &conn_info.listen_stat->fec_to_normal : 0;
     if (disable_fec) {
         assert(data != 0);
-        inner_stat.input_packet_num++;
-        inner_stat.input_packet_size += len;
-        inner_stat.output_packet_num++;
-        inner_stat.output_packet_size += len;
+        stat_add_input(inner_stat, listen_stat, len);
+        stat_add_output(inner_stat, listen_stat, len);
 
         if (data == 0) {
             out_n = 0;
@@ -187,19 +201,17 @@ int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, 
         out_delay[0] = 0;
     } else {
         if (data != 0) {
-            inner_stat.input_packet_num++;
-            inner_stat.input_packet_size += len;
+            stat_add_input(inner_stat, listen_stat, len);
         }
 
-        conn_info.fec_decode_manager.input(data, len);
+        conn_info.fec_decode_manager.input(data, len, conn_info.listen_stat ? &conn_info.listen_stat->fec_drop : 0);
 
         // int n;char ** s_arr;int* len_arr;
         conn_info.fec_decode_manager.output(out_n, out_arr, out_len);
         for (int i = 0; i < out_n; i++) {
             out_delay_buf[i] = 0;
 
-            inner_stat.output_packet_num++;
-            inner_stat.output_packet_size += out_len[i];
+            stat_add_output(inner_stat, listen_stat, out_len[i]);
         }
     }
 
@@ -543,6 +555,83 @@ int unit_test() {
             s_arr[0][len[0]] = 0;
             printf("%s\n", s_arr[0]);
         }
+    }
+
+    // fec_decode_manager_t::input() discard counting (fec_drop_stat_t), with crafted packets.
+    // header: seq(u32) type data_num redundant_num inner_index, then the payload
+    {
+        static char pkt[buf_len];
+        auto make = [](u32_t seq, int type, int data_num, int redundant_num, int idx, int payload_len) -> int {
+            write_u32(pkt, seq);
+            pkt[4] = (char)type;
+            pkt[5] = (char)data_num;
+            pkt[6] = (char)redundant_num;
+            pkt[7] = (char)idx;
+            memset(pkt + 8, 'x', payload_len);
+            if (type == 1 && data_num == 0) write_u16(pkt + 8, (u16_t)(payload_len - sizeof(u16_t)));  // mode-1 data packet
+            return 8 + payload_len;
+        };
+        int n;
+        char **s_arr;
+        int *len;
+
+        // malformed, replay, late, duplicate, decode_failed
+        {
+            fec_decode_manager_t dec;
+            fec_drop_stat_t st;
+            dec.input(pkt, 7, &st);  // shorter than the header
+            assert(st.malformed == 1);
+            dec.input(pkt, make(1, 0, 0, 0, 0, 10), &st);  // mode 0 with data_num 0
+            assert(st.malformed == 2);
+            dec.input(pkt, make(1, 0, 200, 100, 0, 10), &st);  // too many packets in the group
+            assert(st.malformed == 3);
+
+            // mode 1 group 10: the redundant packet says len 10, a data packet of len 20 makes the decode fail
+            dec.input(pkt, make(10, 1, 2, 1, 2, 10), &st);
+            dec.input(pkt, make(10, 1, 2, 1, 2, 10), &st);  // same index again
+            assert(st.duplicate == 1);
+            dec.input(pkt, make(10, 1, 0, 0, 0, 20), &st);  // about to decode, max_len != len: data_check_ok == 0
+            dec.output(n, s_arr, len);
+            assert(n == -1);
+            assert(st.decode_failed == 2);
+            dec.input(pkt, make(10, 1, 0, 0, 1, 10), &st);  // group invalid and still known: late
+            assert(st.late == 1 && st.replay == 0);
+            dec.input(pkt, make(10, 0, 3, 3, 0, 10), &st);  // type differs from the group: still rejected as late first
+            assert(st.late == 2);
+            assert(st.malformed == 3 && st.incomplete == 0);
+        }
+
+        // incomplete: a group whose slot is reused before it could be decoded; fast-sent packets are not counted
+        {
+            fec_decode_manager_t dec;
+            fec_drop_stat_t st;
+            dec.input(pkt, make(100000, 1, 5, 2, 5, 10), &st);  // one redundant packet of a group of 5+2
+            for (u32_t i = 0; i < fec_buff_num; i++) {          // fast-sent data packets of other groups fill all slots
+                dec.input(pkt, make(200000 + i, 1, 0, 0, 0, 10), &st);
+                dec.output(n, s_arr, len);
+                assert(n == 1);
+            }
+            assert(st.incomplete == 1);  // only the redundant packet; the data packets were delivered
+            dec.input(pkt, make(100000, 1, 5, 2, 6, 10), &st);  // its group is gone, the seq is invalid: replay
+            assert(st.replay == 1 && st.late == 0);
+            dec.input(pkt, make(200001, 1, 0, 0, 0, 10), &st);  // fast send does not close a group: same index is a duplicate
+            assert(st.duplicate == 1 && st.late == 0);
+            for (u32_t i = 0; i < fec_buff_num; i++) {  // evicting the fast-sent groups counts nothing
+                dec.input(pkt, make(300000 + i, 1, 0, 0, 0, 10), &st);
+                dec.output(n, s_arr, len);
+            }
+            assert(st.incomplete == 1);
+            assert(st.malformed == 0 && st.duplicate == 1 && st.decode_failed == 0 && st.late == 0);
+        }
+
+        // no counters: same calls without drop_stat must not crash
+        {
+            fec_decode_manager_t dec;
+            dec.input(pkt, 7);
+            dec.input(pkt, make(10, 1, 2, 1, 2, 10));
+            dec.input(pkt, make(10, 1, 0, 0, 0, 20));
+        }
+        printf("fec_drop_stat_t tests passed\n");
     }
 
     myexit(0);

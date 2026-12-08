@@ -55,8 +55,8 @@ static void print_help() {
     printf("    --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you\n");
     printf("                                          can change fec encode parameters dynamically, check readme.md in repository for\n");
     printf("                                          supported commands.\n");
-    printf("    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to list and\n");
-    printf("                                          disconnect clients at runtime. The socket is created with mode 0600.\n");
+    printf("    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show status,\n");
+    printf("                                          and list and disconnect clients at runtime. The socket is created with mode 0600.\n");
     printf("    -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax\n");
     printf("    -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax\n");
     printf("    -q,--queue-len        <number>        fec queue len, only for mode 0, fec will be performed immediately after queue is full.\n");
