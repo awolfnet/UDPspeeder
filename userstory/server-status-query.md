@@ -128,13 +128,14 @@ Packets that pass `de_cook` and are accepted for a client go to the client's FEC
 | Reason | Counter | Today in `fec_decode_manager_t::input()` |
 |---|---|---|
 | Late: the packet belongs to a group that is already decoded or discarded and still known to the decoder. With redundancy, this is **normal**: once enough packets of a group arrived, the rest of the group is not needed. | `fec_drop.late` | rejected by `anti_replay` (trace level); `fec already done` (debug) |
-| Replay: the anti-replay window rejects the sequence number and the group is not known to the decoder (too old, or a replayed packet) | `fec_drop.replay` | rejected by `anti_replay` (trace level) |
+| Replay: a replayed packet inside the anti-replay window. The window rejects the sequence number and the group is no longer known to the decoder | `fec_drop.replay` | rejected by `anti_replay` (trace level) |
 | Duplicate: the same index of the same group arrived again | `fec_drop.duplicate` | `dup fec index` (debug) |
 | Malformed: FEC header or group parameters are invalid or do not match earlier packets of the group | `fec_drop.malformed` | `len =`, `len<0`, `type==1&&len<2`, `unexpected type==0&&data_num==0`, `data_num+redundant_num>=max_fec_packet_num`, `type mismatch`, `unexpected mp[seq].data_num!=...`, `unexpected tmp_seq==seq`, `inner_mp.size()>data_num` (warn) |
 | Decode failed: the group had enough packets, but decoding failed or gave invalid data | `fec_drop.decode_failed` | `blob_decode failed`, `invalid len ...`, `data_check_ok==0` (warn) |
 | Incomplete: the group was discarded before enough packets arrived to decode it, because its buffer slot was reused | `fec_drop.incomplete` | `[dec][failed]` (debug or trace) |
 
 - A late packet and a replayed packet both fail the anti-replay check. They are told apart by whether the decoder still has the group (`mp` contains the sequence number): if it does, the packet is late; otherwise it is a replay.
+- The anti-replay window holds the last 30000 sequence numbers for at most 120 seconds (`anti_replay_buff_size`, `anti_replay_timeout`). A packet older than that passes the anti-replay check and is accepted by the decoder as a new group, as today. That group never completes, so the packet is counted in `incomplete` when the group is discarded, not in `replay`. Detecting such old packets would change the decoder's behavior and is out of scope.
 - `late`, `replay`, `duplicate` and `malformed` count the packet that was just received, on the listen socket it arrived on.
 - `decode_failed` and `incomplete` concern a whole group. They count the packets of that group that were received but never led to a delivered original packet: for mode 0, all received packets of the group; for mode 1, the received redundant packets plus the data packets not already delivered by `decode_fast_send`. They are counted on the listen socket of the packet whose arrival caused the failure or the slot reuse, which may be a different one when the client has switched listen addresses. This is accepted, as for RX original.
 - Groups still pending in a decoder when the client is removed (timeout, `client kill`) are not counted.
@@ -240,7 +241,7 @@ speederctl a522d4d6f1
 ### 5.6 Testing
 
 - Use `tools/udp_test.py` for traffic through the tunnel, against a server with several `--listen-address` / `--listen-port` addresses, and compare the reported counters with what the script sent and received.
-- Cover at least: traffic on one address only; a client switching addresses; FEC on and off (`--disable-fec`); packets with a wrong key (`drop.invalid`); `max_conn_num` reached (`drop.conn_limit`); oversized packets (`drop.oversize`); FEC with redundancy and no loss (only `fec_drop.late` grows); loss higher than the redundancy (`fec_drop.incomplete`); duplicated and replayed packets (`fec_drop.duplicate`, `fec_drop.replay`); a client killed with `client kill` and its counters still present.
+- Cover at least: traffic on one address only; a client switching addresses; FEC on and off (`--disable-fec`); packets with a wrong key (`drop.invalid`); `max_conn_num` reached (`drop.conn_limit`); oversized packets (`drop.oversize`); FEC with redundancy and no loss (only `fec_drop.late` grows); loss higher than the redundancy (`fec_drop.incomplete`); duplicated packets (`fec_drop.duplicate`); packets replayed inside the anti-replay window (`fec_drop.replay`); packets replayed after the window, which end up in `fec_drop.incomplete`; a client killed with `client kill` and its counters still present.
 
 ## 6. Relation to Other User Stories
 
@@ -256,7 +257,7 @@ speederctl a522d4d6f1
 - `speederctl` reports its own version: with `--version`, in `-h`, and in the text output of `status` next to the server version. A version difference is shown, not treated as an error.
 - The version of both programs is the git commit from `git_version.h`.
 - Listen-address counters have the same meaning as the per-client `stat_t` counters and are updated at the same points. Packets the FEC decoder discards after `de_cook` count as RX FEC, not as drops, and are also counted separately by discard reason.
-- Late redundant packets of an already decoded group are counted as `fec_drop.late`, separate from real replays, In the text output they have their own `FEC LATE` column and are left out of the `FEC DROP` column, because they are normal.
+- Late redundant packets of an already decoded group are counted as `fec_drop.late`, separate from real replays. In the text output they have their own `FEC LATE` column and are left out of the `FEC DROP` column, because they are normal.
 - Drop and FEC decoder discard counters exist per listen address only, not per client; `client-management-cli.md` is not changed.
 - The JSON of `status` follows the structure and field names of the `client` commands.
 
