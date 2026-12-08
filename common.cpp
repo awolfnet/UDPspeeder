@@ -860,6 +860,38 @@ int new_listen_socket2(int &fd, address_t &addr) {
 
     return 0;
 }
+// like new_listen_socket2(), for --listen-address/--listen-port: checks socket(), makes IPv6 sockets
+// IPv6-only so that :: and 0.0.0.0 can be used together, and names the address in every error.
+int new_listen_socket3(int &fd, address_t &addr) {
+    char addr_str[max_addr_len];
+    addr.to_str(addr_str);
+
+    fd = socket(addr.get_type(), SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        mylog(log_fatal, "failed to create socket for %s: %s\n", addr_str, get_sock_error());
+        myexit(1);
+    }
+
+    if (addr.get_type() == AF_INET6) {
+        int yes = 1;
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&yes, sizeof(yes)) < 0) {
+            mylog(log_fatal, "failed to set IPV6_V6ONLY for %s: %s\n", addr_str, get_sock_error());
+            myexit(1);
+        }
+    }
+
+    if (::bind(fd, (struct sockaddr *)&addr.inner, addr.get_len()) == -1) {
+        mylog(log_fatal, "failed to bind %s: %s\n", addr_str, get_sock_error());
+        myexit(1);
+    }
+    setnonblocking(fd);
+    set_buf_size(fd, socket_buf_size);
+
+    mylog(log_debug, "listen fd=%d for %s\n", fd, addr_str);
+
+    return 0;
+}
+
 int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *interface_string) {
     fd = socket(addr.get_type(), SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {

@@ -38,6 +38,9 @@ extern int fix_latency;
 
 extern address_t local_addr, remote_addr;
 
+extern std::vector<address_t> listen_addr_list;  // server only: the addresses the server listens on
+extern int listen_addr_from_options;             // 1 when the list comes from --listen-address/--listen-port
+
 extern address_t *out_addr;
 extern char *out_interface;
 

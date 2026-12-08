@@ -110,6 +110,7 @@ const int default_mtu = 1250;
 const u32_t conv_timeout = 180000;
 const int max_conv_num = 10000;
 const int max_conn_num = 200;
+const int max_listen_addr_num = 1024;  // limit for --listen-address x --listen-port
 
 /*
 const u32_t max_handshake_conn_num=10000;
@@ -429,6 +430,7 @@ int new_listen_socket(int &fd, u32_t ip, int port);
 int new_connected_socket(int &fd, u32_t ip, int port);
 
 int new_listen_socket2(int &fd, address_t &addr);
+int new_listen_socket3(int &fd, address_t &addr);
 int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *out_interface);
 
 struct not_copy_able_t {

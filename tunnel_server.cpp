@@ -6,10 +6,49 @@
  */
 
 #include "tunnel.h"
+#if !defined(__MINGW32__)
+#include <sys/resource.h>
+#endif
 
 static void conn_timer_cb(struct ev_loop *loop, struct ev_timer *watcher, int revents);
 static void fec_encode_cb(struct ev_loop *loop, struct ev_timer *watcher, int revents);
 static void remote_cb(struct ev_loop *loop, struct ev_io *watcher, int revents);
+
+// one listen socket of the server. watcher.data points back to this struct.
+struct listen_sock_t {
+    int fd;
+    address_t addr;  // bound address, read once at startup
+    ev_io watcher;
+};
+// sized once before any watcher is started, never resized afterwards, so watcher addresses stay valid
+static std::vector<listen_sock_t> listen_socks;
+
+// make sure the open file limit leaves room for all listen sockets; raise the soft limit if needed
+static void check_fd_limit_for_listen(size_t listen_num) {
+#if !defined(__MINGW32__)
+    rlim_t need = (rlim_t)listen_num + 256;  // margin for timers, -r sockets, mgmt and log
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= need) return;
+
+    rlim_t old_cur = rl.rlim_cur;
+    rlim_t new_cur = need;
+    if (rl.rlim_max != RLIM_INFINITY && new_cur > rl.rlim_max) new_cur = rl.rlim_max;
+    if (new_cur > old_cur) {
+        rl.rlim_cur = new_cur;
+        if (setrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            mylog(log_info, "raised open file limit from %llu to %llu for %d listen addresses\n",
+                  (unsigned long long)old_cur, (unsigned long long)new_cur, (int)listen_num);
+        } else {
+            new_cur = old_cur;
+        }
+    }
+    if (new_cur < need) {
+        mylog(log_warn, "open file limit %llu is low for %d listen addresses, consider raising ulimit -n\n",
+              (unsigned long long)new_cur, (int)listen_num);
+    }
+#endif
+}
 
 enum tmp_mode_t { is_from_remote = 0,
                   is_fec_timeout,
@@ -122,7 +161,8 @@ void data_from_remote_or_fec_timeout_or_conn_timer(conn_info_t &conn_info, fd64_
 static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) {
     assert(!(revents & EV_ERROR));
 
-    int local_listen_fd = watcher->fd;
+    listen_sock_t *ls = (listen_sock_t *)watcher->data;
+    int local_listen_fd = ls->fd;
     int ret;
 
     mylog(log_trace, "events[idx].data.u64 == (u64_t)local_listen_fd\n");
@@ -167,16 +207,8 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         conn_info.addr = addr;
         conn_info.loop = ev_default_loop(0);
         conn_info.local_listen_fd = local_listen_fd;
+        conn_info.local_listen_addr = ls->addr;
         conn_info.first_seen_time = get_current_time();
-        {
-            address_t::storage_t listen_addr_in = {0};
-            socklen_t listen_addr_len = sizeof(address_t::storage_t);
-            if (getsockname(local_listen_fd, (struct sockaddr *)&listen_addr_in, &listen_addr_len) == 0) {
-                conn_info.local_listen_addr.from_sockaddr((struct sockaddr *)&listen_addr_in, listen_addr_len);
-            } else {
-                conn_info.local_listen_addr = local_addr;
-            }
-        }
 
         // u64_t fec_fd64=conn_info.fec_encode_manager.get_timer_fd64();
         // mylog(log_debug,"fec_fd64=%llu\n",fec_fd64);
@@ -205,6 +237,16 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         mylog(log_info, "new connection from %s\n", addr.get_str());
     }
     conn_info_t &conn_info = conn_manager.find_insert(addr);
+
+    if (conn_info.local_listen_fd != local_listen_fd) {
+        // the client now sends to another listen address: reply from that one from now on
+        char old_listen[max_addr_len], new_listen[max_addr_len];  // get_str() uses one static buffer
+        conn_info.local_listen_addr.to_str(old_listen);
+        ls->addr.to_str(new_listen);
+        mylog(log_debug, "client %s moved from listen %s to %s\n", addr.get_str(), old_listen, new_listen);
+        conn_info.local_listen_fd = local_listen_fd;
+        conn_info.local_listen_addr = ls->addr;
+    }
 
     conn_info.update_active_time();
     conn_info.last_recv_time = get_current_time();  // only packets from the client count here
@@ -337,8 +379,25 @@ int tunnel_server_event_loop() {
     // int epoll_fd;
     // int remote_fd;
 
-    int local_listen_fd;
-    new_listen_socket2(local_listen_fd, local_addr);
+    assert(!listen_addr_list.empty());
+    if (listen_addr_from_options) {
+        check_fd_limit_for_listen(listen_addr_list.size());
+    }
+    listen_socks.resize(listen_addr_list.size());
+    for (size_t i = 0; i < listen_addr_list.size(); i++) {
+        listen_sock_t &ls = listen_socks[i];
+        if (listen_addr_from_options)
+            new_listen_socket3(ls.fd, listen_addr_list[i]);
+        else
+            new_listen_socket2(ls.fd, listen_addr_list[i]);  // -l: unchanged behavior and messages
+
+        ls.addr = listen_addr_list[i];
+        address_t::storage_t bound_addr_in = {0};
+        socklen_t bound_addr_len = sizeof(address_t::storage_t);
+        if (getsockname(ls.fd, (struct sockaddr *)&bound_addr_in, &bound_addr_len) == 0) {
+            ls.addr.from_sockaddr((struct sockaddr *)&bound_addr_in, bound_addr_len);
+        }
+    }
 
     // epoll_fd = epoll_create1(0);
     // assert(epoll_fd>0);
@@ -360,9 +419,12 @@ int tunnel_server_event_loop() {
     //	mylog(log_fatal,"add  udp_listen_fd error\n");
     //	myexit(-1);
     // }
-    struct ev_io local_listen_watcher;
-    ev_io_init(&local_listen_watcher, local_listen_cb, local_listen_fd, EV_READ);
-    ev_io_start(loop, &local_listen_watcher);
+    for (size_t i = 0; i < listen_socks.size(); i++) {
+        listen_sock_t &ls = listen_socks[i];
+        ev_io_init(&ls.watcher, local_listen_cb, ls.fd, EV_READ);
+        ls.watcher.data = &ls;
+        ev_io_start(loop, &ls.watcher);
+    }
 
     // ev.events = EPOLLIN;
     // ev.data.u64 = delay_manager.get_timer_fd();
@@ -376,7 +438,14 @@ int tunnel_server_event_loop() {
 
     // mylog(log_debug," delay_manager.get_timer_fd() =%d\n", delay_manager.get_timer_fd());
 
-    mylog(log_info, "now listening at %s\n", local_addr.get_str());
+    if (!listen_addr_from_options) {
+        mylog(log_info, "now listening at %s\n", local_addr.get_str());  // unchanged for -l, scripts may parse it
+    } else {
+        mylog(log_info, "now listening at %d addresses:\n", (int)listen_socks.size());
+        for (size_t i = 0; i < listen_socks.size(); i++) {
+            mylog(log_info, "    %s\n", listen_socks[i].addr.get_str());
+        }
+    }
 
     // my_timer_t timer;
     // timer.add_fd_to_epoll(epoll_fd);

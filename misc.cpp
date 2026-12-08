@@ -27,6 +27,9 @@ int output_interval_max = 0 * 1000;
 int fix_latency = 0;
 
 address_t local_addr, remote_addr;
+
+std::vector<address_t> listen_addr_list;
+int listen_addr_from_options = 0;
 address_t *out_addr = 0;
 char *out_interface = 0;
 // u32_t local_ip_uint32,remote_ip_uint32=0;
@@ -546,6 +549,86 @@ int unit_test() {
     return 0;
 }
 
+// --listen-address: one IPv4 or IPv6 address, no port, no brackets. Exits on error.
+static void parse_listen_address(const char *str, std::vector<address_t> &ips) {
+    unsigned char bin[sizeof(struct in6_addr)];
+    int family;
+    if (inet_pton(AF_INET, str, bin) == 1) {
+        family = AF_INET;
+    } else if (inet_pton(AF_INET6, str, bin) == 1) {
+        family = AF_INET6;
+    } else {
+        mylog(log_fatal, "invalid --listen-address %s: expected an IPv4 or IPv6 address without port or brackets\n", str);
+        myexit(-1);
+        return;
+    }
+    address_t ip;
+    ip.from_ip_port_new(family, bin, 0);
+    for (size_t i = 0; i < ips.size(); i++) {
+        if (memcmp(&ips[i].inner, &ip.inner, sizeof(ip.inner)) == 0) {
+            mylog(log_fatal, "duplicate --listen-address %s\n", str);
+            myexit(-1);
+        }
+    }
+    ips.push_back(ip);
+}
+
+// one decimal port 1-65535, the whole string. returns 0 on success.
+static int parse_port_number(const char *str, int &port) {
+    if (str[0] < '0' || str[0] > '9') return -1;
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(str, &end, 10);
+    if (errno != 0 || *end != 0 || v < 1 || v > 65535) return -1;
+    port = (int)v;
+    return 0;
+}
+
+// --listen-port: N or N-M. Exits on error.
+static void parse_listen_port(const char *str, std::vector<int> &ports, std::vector<char> &port_used) {
+    char buf[32];
+    int from, to;
+    const char *dash = strchr(str, '-');
+    int ok;
+    if (dash == NULL) {
+        ok = parse_port_number(str, from) == 0;
+        to = from;
+    } else {
+        size_t len = dash - str;
+        ok = len > 0 && len < sizeof(buf);
+        if (ok) {
+            memcpy(buf, str, len);
+            buf[len] = 0;
+            ok = parse_port_number(buf, from) == 0 && parse_port_number(dash + 1, to) == 0 && from <= to;
+        }
+    }
+    if (!ok) {
+        mylog(log_fatal, "invalid --listen-port %s: expected a port or a range like 5000-5007, ports 1-65535\n", str);
+        myexit(-1);
+    }
+    for (int p = from; p <= to; p++) {
+        if (port_used[p]) {
+            mylog(log_fatal, "duplicate --listen-port %d\n", p);
+            myexit(-1);
+        }
+        port_used[p] = 1;
+        ports.push_back(p);
+    }
+}
+
+static int is_wildcard_ip(address_t &ip) {
+    if (ip.get_type() == AF_INET) return ip.inner.ipv4.sin_addr.s_addr == 0;
+    static const unsigned char zero[sizeof(struct in6_addr)] = {0};
+    return memcmp(&ip.inner.ipv6.sin6_addr, zero, sizeof(zero)) == 0;
+}
+
+static void ip_to_str(address_t &ip, char *s) {
+    if (ip.get_type() == AF_INET)
+        inet_ntop(AF_INET, &ip.inner.ipv4.sin_addr, s, max_addr_len);
+    else
+        inet_ntop(AF_INET6, &ip.inner.ipv6.sin6_addr, s, max_addr_len);
+}
+
 void process_arg(int argc, char *argv[]) {
     int is_client = 0, is_server = 0;
     int i, j, k;
@@ -582,6 +665,8 @@ void process_arg(int argc, char *argv[]) {
             {"debug-fec-dec", no_argument, 0, 1},
             {"fifo", required_argument, 0, 1},
             {"mgmt-sock", required_argument, 0, 1},
+            {"listen-address", required_argument, 0, 1},
+            {"listen-port", required_argument, 0, 1},
             //{"sub-net", required_argument, 0, 1},
             {"local-address", required_argument, 0, 1},
             {"remote-address", required_argument, 0, 1},
@@ -630,6 +715,10 @@ void process_arg(int argc, char *argv[]) {
     log_bare(log_info, "\n");
 
     int no_l = 1, no_r = 1;
+    int has_listen_address = 0, has_listen_port = 0;
+    std::vector<address_t> listen_ips;
+    std::vector<int> listen_ports;
+    std::vector<char> listen_port_used(65536, 0);
     while ((opt = getopt_long(argc, argv, "l:r:hcsk:j:f:p:n:i:q:", long_options, &option_index)) != -1) {
         // string opt_key;
         // opt_key+=opt;
@@ -842,6 +931,12 @@ void process_arg(int argc, char *argv[]) {
                     mylog(log_fatal, "--mgmt-sock is only supported on Linux\n");
                     myexit(-1);
 #endif
+                } else if (strcmp(long_options[option_index].name, "listen-address") == 0) {
+                    has_listen_address = 1;
+                    parse_listen_address(optarg, listen_ips);
+                } else if (strcmp(long_options[option_index].name, "listen-port") == 0) {
+                    has_listen_port = 1;
+                    parse_listen_port(optarg, listen_ports, listen_port_used);
                 } else if (strcmp(long_options[option_index].name, "keep-reconnect") == 0) {
                     keep_reconnect = 1;
                     mylog(log_info, "keep_reconnect enabled\n");
@@ -898,7 +993,21 @@ void process_arg(int argc, char *argv[]) {
         program_mode = server_mode;
     }
 
+    // checked after the loop, so the order of the options does not matter
+    if ((has_listen_address || has_listen_port) && program_mode != server_mode) {
+        mylog(log_fatal, "--listen-address and --listen-port are only valid with -s\n");
+        myexit(-1);
+    }
+    if (has_listen_address != has_listen_port) {
+        mylog(log_fatal, "--listen-address and --listen-port must be used together\n");
+        myexit(-1);
+    }
+    int use_listen_options = has_listen_address && has_listen_port;
+    int l_given = !no_l;
+
     if (working_mode == tunnel_mode) {
+        if (use_listen_options)
+            no_l = 0;  // -l is optional when both options are given
         if (no_l)
             mylog(log_fatal, "error: -l not found\n");
         if (no_r)
@@ -913,6 +1022,51 @@ void process_arg(int argc, char *argv[]) {
             mylog(log_fatal, "error: -l not found\n");
             myexit(-1);
         }
+    }
+
+    listen_addr_list.clear();
+    if (use_listen_options) {
+        // a wildcard and a specific ip of the same family would collide on every port
+        for (int family_idx = 0; family_idx < 2; family_idx++) {
+            u32_t family = family_idx == 0 ? AF_INET : AF_INET6;
+            int wildcard = -1, specific = -1;
+            for (size_t i = 0; i < listen_ips.size(); i++) {
+                if (listen_ips[i].get_type() != family) continue;
+                if (is_wildcard_ip(listen_ips[i])) {
+                    if (wildcard < 0) wildcard = (int)i;
+                } else {
+                    if (specific < 0) specific = (int)i;
+                }
+            }
+            if (wildcard >= 0 && specific >= 0) {
+                char w[max_addr_len], sp[max_addr_len];
+                ip_to_str(listen_ips[wildcard], w);
+                ip_to_str(listen_ips[specific], sp);
+                mylog(log_fatal, "--listen-address %s cannot be combined with %s\n", w, sp);
+                myexit(-1);
+            }
+        }
+
+        u64_t n = (u64_t)listen_ips.size() * (u64_t)listen_ports.size();
+        if (n > (u64_t)max_listen_addr_num) {
+            mylog(log_fatal, "too many listen addresses: %llu (max %d)\n", (unsigned long long)n, max_listen_addr_num);
+            myexit(-1);
+        }
+
+        if (l_given) {
+            mylog(log_info, "-l %s ignored, using --listen-address/--listen-port\n", local_addr.get_str());
+        }
+
+        for (size_t i = 0; i < listen_ips.size(); i++) {
+            for (size_t j = 0; j < listen_ports.size(); j++) {
+                address_t a = listen_ips[i];
+                a.set_port(listen_ports[j]);
+                listen_addr_list.push_back(a);
+            }
+        }
+        listen_addr_from_options = 1;
+    } else if (program_mode == server_mode) {
+        listen_addr_list.push_back(local_addr);
     }
 
     int ret = g_fec_par.rs_from_str(rs_par_str);
