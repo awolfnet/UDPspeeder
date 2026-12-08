@@ -84,7 +84,6 @@ How the listen addresses are built:
 - `--listen-address` and `--listen-port` must be used together or not at all. Using only one of them is rejected with a clear error, for example `--listen-address and --listen-port must be used together`.
 - The format and parsing of `-l` do not change, so existing command lines and scripts keep working. Without the new options, `-l` is required exactly as today.
 - When the new options are given, `-l` is not required. If `-l` is given as well, the new options take precedence and the `-l` address is not listened on. The server logs this at info level, for example `-l 0.0.0.0:4096 ignored, using --listen-address/--listen-port`.
-- Both options can also be given in the config file used by `--conf-file`, like other long options.
 - Both options are valid only in server mode (`-s`). With `-c`, giving either of them is rejected with a clear error, for example `--listen-address and --listen-port are only valid with -s`. Client mode keeps its current `-l` rules unchanged.
 - The table above applies to `-s` only.
 
@@ -202,7 +201,7 @@ In phase 1, the behavior of client mode (`-c`) does not change:
 - [ ] With both new options, the server starts without `-l`.
 - [ ] Without the new options, `-l` is still required, and existing command lines and scripts work without changes.
 - [ ] IPv4 and IPv6 values of `--listen-address` can be used together.
-- [ ] Both options can be given in the config file, and their order on the command line does not matter.
+- [ ] The order of the options on the command line does not matter.
 - [ ] The server binds all listen addresses at startup and logs each of them and the total count.
 - [ ] If any address fails to bind, the server logs the address and the reason and exits with a non-zero status.
 - [ ] Invalid or duplicate IPs, invalid ranges, duplicate ports, conflicting wildcard/specific addresses and too many addresses are rejected with a clear error.
