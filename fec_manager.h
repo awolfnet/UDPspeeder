@@ -54,7 +54,7 @@ struct fec_parameter_t {
                 return -1;
             }
             if (x < 1 || y < 0 || x + y > max_fec_packet_num) {
-                mylog(log_warn, "invalid value x=%d y=%d, x should >=1, y should >=0, x +y should <%d\n", x, y, max_fec_packet_num);
+                mylog(log_warn, "invalid value x=%d y=%d, x should >=1, y should >=0, x +y should <=%d\n", x, y, max_fec_packet_num);
                 return -1;
             }
             tmp_par.x = x;

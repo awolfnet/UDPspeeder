@@ -510,8 +510,12 @@ int fec_decode_manager_t::input(char *s, int len) {
         mylog(log_warn, "unexpected type==0&&data_num==0\n");
         return -1;
     }
-    if (data_num + redundant_num >= max_fec_packet_num) {
-        mylog(log_warn, "data_num+redundant_num>=max_fec_packet_num\n");
+    if (data_num + redundant_num > max_fec_packet_num) {
+        mylog(log_warn, "data_num+redundant_num>max_fec_packet_num\n");
+        return -1;
+    }
+    if (data_num != 0 && inner_index >= data_num + redundant_num) {
+        mylog(log_warn, "inner_index>=data_num+redundant_num    %d %d %d\n", inner_index, data_num, redundant_num);
         return -1;
     }
     if (!anti_replay.is_valid(seq)) {
@@ -538,10 +542,21 @@ int fec_decode_manager_t::input(char *s, int len) {
         }
     }
 
-    if (data_num != 0) {
+    if (data_num == 0) {
+        // data packets of type 1 dont carry data_num, so check against the one learned from redundant packets
+        if (mp[seq].data_num != -1 && inner_index >= mp[seq].data_num) {
+            mylog(log_warn, "inner_index>=mp[seq].data_num    %d %d\n", inner_index, mp[seq].data_num);
+            return -1;
+        }
+    } else {
         // mp[seq].data_counter++;
 
         if (mp[seq].data_num == -1) {
+            // everything received so far came without data_num, group_mp is sorted so only the last index matters
+            if (!mp[seq].group_mp.empty() && mp[seq].group_mp.rbegin()->first >= data_num) {
+                mylog(log_warn, "existing inner_index>=data_num    %d %d\n", mp[seq].group_mp.rbegin()->first, data_num);
+                return -1;
+            }
             mp[seq].data_num = data_num;
             mp[seq].redundant_num = redundant_num;
             mp[seq].len = len;

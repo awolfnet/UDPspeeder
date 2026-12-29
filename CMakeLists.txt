@@ -14,6 +14,7 @@ set(SOURCE_FILES
         common.cpp
         lib/fec.cpp
         lib/rs.cpp
+        crc32/Crc32.cpp
         packet.cpp
         delay_manager.cpp
         fd_manager.cpp
