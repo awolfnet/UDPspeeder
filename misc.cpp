@@ -285,6 +285,7 @@ int handle_command(char *s) {
             return -1;
         }
         g_fec_par.mtu = a;
+        g_fec_par.version++;  // make existing connections pick up the change
     } else if (strncmp(s, "queue-len", strlen("queue-len")) == 0) {
         mylog(log_info, "got command [queue-len]\n");
         sscanf(s, "queue-len %d", &a);
@@ -293,6 +294,7 @@ int handle_command(char *s) {
             return -1;
         }
         g_fec_par.queue_len = a;
+        g_fec_par.version++;
     } else if (strncmp(s, "mode", strlen("mode")) == 0) {
         mylog(log_info, "got command [mode]\n");
         sscanf(s, "mode %d", &a);
@@ -314,6 +316,7 @@ int handle_command(char *s) {
             return -1;
         }
         g_fec_par.timeout = a * 1000;
+        g_fec_par.version++;
     } else {
         mylog(log_info, "unknown command\n");
     }
@@ -624,6 +627,31 @@ int unit_test() {
             assert(st.malformed == 0 && st.duplicate == 1 && st.decode_failed == 0 && st.late == 0);
         }
 
+        // an index outside of the group is malformed, it must not abort the process
+        {
+            static fec_decode_manager_t dec;  // too large for one more on the stack
+            fec_drop_stat_t st;
+            assert(dec.input(pkt, make(1, 0, 1, 0, 5, 10), &st) == -1);  // mode 0
+            assert(dec.input(pkt, make(2, 1, 1, 0, 5, 10), &st) == -1);  // mode 1
+            assert(st.malformed == 2);
+
+            // mode 1 data packet with a bad index, the group size is learned later
+            assert(dec.input(pkt, make(3, 1, 0, 0, 5, 10), &st) == 0);
+            dec.output(n, s_arr, len);
+            assert(n == 1);
+            assert(dec.input(pkt, make(3, 1, 2, 1, 2, 10), &st) == -1);
+            assert(st.malformed == 3);
+
+            // the group size is known first
+            assert(dec.input(pkt, make(4, 1, 2, 1, 2, 10), &st) == 0);
+            assert(dec.input(pkt, make(4, 1, 0, 0, 5, 10), &st) == -1);
+            assert(st.malformed == 4);
+
+            // x+y==max_fec_packet_num is accepted by rs_from_str(), so the decoder has to accept it too
+            assert(dec.input(pkt, make(5, 1, 200, 55, 254, 10), &st) == 0);
+            assert(st.malformed == 4);
+        }
+
         // no counters: same calls without drop_stat must not crash
         {
             fec_decode_manager_t dec;
@@ -632,6 +660,19 @@ int unit_test() {
             dec.input(pkt, make(10, 1, 0, 0, 0, 20));
         }
         printf("fec_drop_stat_t tests passed\n");
+    }
+
+    // every fifo command has to bump the version, otherwise existing connections ignore the change
+    {
+        const char *cmds[] = {"mtu 1200", "queue-len 100", "timeout 5"};
+        for (int i = 0; i < 3; i++) {
+            char cmd[100];
+            strcpy(cmd, cmds[i]);
+            int version = g_fec_par.version;
+            assert(handle_command(cmd) == 0);
+            assert(g_fec_par.version == version + 1);
+        }
+        printf("fifo command tests passed\n");
     }
 
     myexit(0);

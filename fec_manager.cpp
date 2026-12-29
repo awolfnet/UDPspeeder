@@ -526,8 +526,14 @@ int fec_decode_manager_t::input(char *s, int len, fec_drop_stat_t *drop_stat) {
         add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
         return -1;
     }
-    if (data_num + redundant_num >= max_fec_packet_num) {
-        mylog(log_warn, "data_num+redundant_num>=max_fec_packet_num\n");
+    if (data_num + redundant_num > max_fec_packet_num) {
+        mylog(log_warn, "data_num+redundant_num>max_fec_packet_num\n");
+        add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
+        return -1;
+    }
+    // an index outside of the group would make rs_decode2() fail below, and its assert abort the process
+    if (data_num != 0 && inner_index >= data_num + redundant_num) {
+        mylog(log_warn, "inner_index>=data_num+redundant_num    %d %d %d\n", inner_index, data_num, redundant_num);
         add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
         return -1;
     }
@@ -563,10 +569,23 @@ int fec_decode_manager_t::input(char *s, int len, fec_drop_stat_t *drop_stat) {
         }
     }
 
-    if (data_num != 0) {
+    if (data_num == 0) {
+        // mode 1 data packets dont carry data_num, check them against the one learned from redundant packets
+        if (mp[seq].data_num != -1 && inner_index >= mp[seq].data_num) {
+            mylog(log_warn, "inner_index>=mp[seq].data_num    %d %d\n", inner_index, mp[seq].data_num);
+            add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
+            return -1;
+        }
+    } else {
         // mp[seq].data_counter++;
 
         if (mp[seq].data_num == -1) {
+            // all packets so far came without data_num; group_mp is sorted, so checking the last index is enough
+            if (!mp[seq].group_mp.empty() && mp[seq].group_mp.rbegin()->first >= data_num) {
+                mylog(log_warn, "existing inner_index>=data_num    %d %d\n", mp[seq].group_mp.rbegin()->first, data_num);
+                add_fec_drop(drop_stat, &fec_drop_stat_t::malformed, 1);
+                return -1;
+            }
             mp[seq].data_num = data_num;
             mp[seq].redundant_num = redundant_num;
             mp[seq].len = len;
