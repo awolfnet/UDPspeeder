@@ -269,6 +269,7 @@ int handle_command(char *s) {
             return -1;
         }
         g_fec_par.mtu = a;
+        g_fec_par.version++;  // make existing connections pick up the change
     } else if (strncmp(s, "queue-len", strlen("queue-len")) == 0) {
         mylog(log_info, "got command [queue-len]\n");
         sscanf(s, "queue-len %d", &a);
@@ -277,6 +278,7 @@ int handle_command(char *s) {
             return -1;
         }
         g_fec_par.queue_len = a;
+        g_fec_par.version++;
     } else if (strncmp(s, "mode", strlen("mode")) == 0) {
         mylog(log_info, "got command [mode]\n");
         sscanf(s, "mode %d", &a);
@@ -298,6 +300,7 @@ int handle_command(char *s) {
             return -1;
         }
         g_fec_par.timeout = a * 1000;
+        g_fec_par.version++;
     } else {
         mylog(log_info, "unknown command\n");
     }
@@ -539,6 +542,52 @@ int unit_test() {
             s_arr[0][len[0]] = 0;
             printf("%s\n", s_arr[0]);
         }
+    }
+
+    {
+        // malformed groups must be dropped, not abort the process
+        int n;
+        char **s_arr;
+        int *len;
+        u32_t seq = 0x12345678;
+        auto feed = [&](int type, int data_num, int redundant_num, int inner_index) {
+            char pkt[8 + 10] = {0};
+            write_u32(pkt, seq);
+            pkt[4] = (char)type;
+            pkt[5] = (char)data_num;
+            pkt[6] = (char)redundant_num;
+            pkt[7] = (char)inner_index;
+            write_u16(pkt + 8, 8);
+            int ret = fec_decode_manager.input(pkt, sizeof(pkt));
+            fec_decode_manager.output(n, s_arr, len);
+            return ret;
+        };
+        // index outside of the group
+        assert(feed(0, 1, 0, 5) == -1);
+        assert(feed(1, 1, 0, 5) == -1);
+        // mode 1, index of a data packet turns out to be bad once the group size is known
+        assert(feed(1, 0, 0, 5) == 0);
+        assert(feed(1, 2, 1, 2) == -1);
+        // same, but the group size is known first
+        seq++;
+        assert(feed(1, 2, 1, 2) == 0);
+        assert(feed(1, 0, 0, 5) == -1);
+        // x+y==max_fec_packet_num is allowed by rs_from_str(), the decoder has to accept it
+        seq++;
+        assert(feed(1, 200, 55, 254) == 0);
+        printf("malformed packet test ok\n");
+    }
+    {
+        // every fifo command has to bump the version, otherwise existing connections ignore it
+        const char *cmds[] = {"mtu 1200", "queue-len 100", "timeout 5"};
+        for (int i = 0; i < 3; i++) {
+            char cmd[100];
+            strcpy(cmd, cmds[i]);
+            int version = g_fec_par.version;
+            assert(handle_command(cmd) == 0);
+            assert(g_fec_par.version == version + 1);
+        }
+        printf("fifo command test ok\n");
     }
 
     myexit(0);
