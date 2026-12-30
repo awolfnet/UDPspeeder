@@ -28,7 +28,7 @@ How this story meets the goals:
 | 2. Splitting packets | In FEC mode 0, upper-layer packets are cut into shards, and the shards of one group go to different connections | Mode 1 spreads whole packets but never cuts them |
 | 3. Consecutive loss | A burst on one connection is spread over several FEC groups (section 3.2) | No help if one congested link drops packets of all connections at the same time |
 | 4. Throughput | Up to the sum of the limits of the connections | See the next table |
-| 5. Load balancing | Packets are given to the working connections in turn, so each carries the same share; a failed one gets none (sections 3.2 and 3.4) | A slow or lossy connection that still works keeps its full share (section 6) |
+| 5. Load balancing | Packets are given to the working connections in turn, so each carries the same share; a failed one gets none (sections 3.2 and 3.4) | A slow or lossy connection that still works keeps its full share (section 5) |
 
 When throughput improves and when it does not:
 
@@ -131,11 +131,11 @@ Connections may have different delays, so packets can arrive in a different orde
 
 - "Several connections" means several UDP flows of one client process (confirmed on 2026-12-31).
 - The goals in section 1 were set on 2026-12-31. Because of goals 2 and 3, the packets of one FEC group are spread over the connections; whole groups are never assigned to one connection.
+- The first version gives every working connection an equal share (decided on 2026-12-31). Moving traffic away from connections with more loss is left for later, after measuring the first version. It needs the receiver to report the loss of each connection to the sender, in both directions.
 - One FEC encoder and decoder for all connections, not one per connection.
 
 ## 6. Open Questions
 
-- **Load balancing: are equal shares enough, or should traffic move away from connections with more loss?** This draft uses equal shares. Shifting traffic needs the receiver to report the loss of each connection to the sender, in both directions, and less even shares weaken the protection against losing the most used connection.
 - The maximum of 16 connections, and 4 as the recommended value.
 
 ## 7. Acceptance Criteria
