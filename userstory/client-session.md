@@ -36,17 +36,13 @@ Out of scope: opening more than one connection or changing ports on purpose (the
 
 ## 3. Workflow
 
-### 3.1 Enabling It
+### 3.1 Upgrading
 
-```text
---wire-format <legacy|session>     default: legacy
-```
-
-- `legacy` is today's format. Without the option, nothing changes, on the wire or in behavior.
-- Both ends must use the same value. A server uses one format for all its clients. A `session` server drops `legacy` packets as `drop.invalid`. A `legacy` server cannot recognize `session` packets if the key is the same: no data gets through, but it may create an unusable client entry, which times out.
-- The server does not accept both formats at once; it cannot tell them apart reliably. To migrate step by step, run a second server process on other ports.
-- The existing `-k` can stay in use. Without `-k` (or with `--disable-xor`), `session` works but logs a warning, because anyone can then read and forge the ID.
-- `--disable-obscure` and `--disable-checksum` are rejected with `session`. Without obscuring, the ID would be the same bytes in every packet; without the checksum, a damaged packet could be taken for another client's.
+- The new format replaces the old one. There is no option to choose, and no code for the old format remains.
+- Client and server must be upgraded together. An old and a new version cannot exchange data in either direction. A new server drops packets of an old client as `drop.invalid`. An old server does not recognize packets of a new client; it may create an unusable client entry, which times out.
+- Existing command lines keep working on both ends, except for the two options below. The existing `-k` can stay in use.
+- `--disable-obscure` and `--disable-checksum` are removed and rejected with a clear error. Without obscuring, the ID would be the same bytes in every packet of a client; without the checksum, a damaged packet could be taken for another client's.
+- Without `-k` (or with `--disable-xor`) the tunnel works, but logs a warning, because anyone can then read and forge the ID.
 
 ### 3.2 Packet Format
 
@@ -58,11 +54,11 @@ type (1) | connection index (1) | session ID (8) | packet number (8) | payload |
 - The payload of a data packet is exactly what the FEC encoder outputs today. FEC itself does not change.
 - The packet number starts at 0 for a new session and increases by one for every packet the client sends, over all its connections. The server numbers its packets too, but the client does not check them.
 - Types: data, keepalive (no payload), probe and probe reply. The last three are used by the two following stories. The two directions use different type values, so a packet sent back to its sender is dropped. Unknown types are dropped.
-- A connection index above 15 or a packet number of 2^48 or more is invalid. Together with the type, this filters out `legacy` packets that carry the same `-k`.
+- A connection index above 15 or a packet number of 2^48 or more is invalid. Together with the type, this filters out packets of an old version with the same `-k`.
 
 Size compared with today:
 
-| | legacy | session |
+| | Old format | New format |
 |---|---|---|
 | Added to each packet, on top of the 8-byte FEC header | 9–37 bytes | 27–55 bytes |
 | Largest IPv4 packet with the default `--mtu 1250`, mode 0 | 1323 | 1341 |
@@ -101,11 +97,12 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 
 - No threads; keep the libev loop.
 - Reuse `do_cook()` and `de_cook()` unchanged; add and remove the header around them. No new library is needed.
-- Keep the `legacy` code path as it is, keyed by address.
+- Key `conn_manager_t` by session ID instead of address. Remove the lookup by address, the old format, and the `disable_obscure` and `disable_checksum` switches.
 
 ## 5. Relation to Other User Stories
 
-- `client-management-cli.md` decided that clients are identified only by IP:port and that no client ID is added. That stays true for `legacy`. This story replaces that decision for `session`.
+- `client-management-cli.md` decided that clients are identified only by IP:port and that no client ID is added. This story replaces that decision.
+- `port-hopping-phase1-multi-listen.md` requires an unchanged client to work with the server, and identifies clients by source address. Both end with this story; the listen options stay as they are.
 - `p2p-policy-based-ip-tunnel.md` needs the server to follow the client's address. Section 3.3 provides it.
 - `server-status-query.md`: packets rejected as repeated or too old get a new counter, `drop.replay`.
 
@@ -121,14 +118,15 @@ The XOR protection is weak by design, and this was accepted (section 7):
 
 ## 7. Decisions
 
-- The packet format keeps XOR and CRC32, and only the header is added (decided on 2026-12-31). XChaCha20-Poly1305 was proposed as well: it would prevent forged IDs, but add 59–91 bytes per packet and need a new `-k`. Encryption can be added later as another `--wire-format` value.
-- `legacy` stays the default.
+- The packet format keeps XOR and CRC32, and only the header is added (decided on 2026-12-31). XChaCha20-Poly1305 was proposed as well: it would prevent forged IDs, but add 59–91 bytes per packet and need a new `-k`.
+- No compatibility with the old format and no option to choose one, because all nodes are upgraded at the same time (decided on 2026-12-31).
 
 ## 8. Acceptance Criteria
 
-- [ ] Without `--wire-format`, the packets and the behavior are the same as before, and old and new versions work together.
-- [ ] With `session` on both ends, traffic works in FEC mode 0, mode 1 and with `--disable-fec`.
-- [ ] With different keys on the two ends, or a `legacy` client and a `session` server, packets are dropped and counted. With a `session` client and a `legacy` server, no data gets through. Nothing crashes in any combination.
+- [ ] Existing command lines, apart from the two removed options, work after upgrading both ends.
+- [ ] `--disable-obscure` and `--disable-checksum` are rejected with a clear error.
+- [ ] Traffic works in FEC mode 0, mode 1 and with `--disable-fec`.
+- [ ] With different keys on the two ends, packets are dropped and counted. Packets of an old version do not create a client or crash the server.
 - [ ] When the client's source port changes during a transfer, the client stays the same in `speederctl`, and the source port seen by the `-r` target does not change.
 - [ ] A late packet from an old address does not move the replies back to it.
 - [ ] A recorded packet sent again from another address is dropped, counted, and does not redirect replies.

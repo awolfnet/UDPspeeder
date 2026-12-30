@@ -21,9 +21,9 @@ So that I can see whether hopping works, how traffic is spread and which ports a
 | `client list` | Same rows, one per client. New columns `ID` and `CONNS` (connections in use / known). `ADDRESS` and `LISTEN` are those of the most recent valid data or keepalive packet |
 | `client show <id\|ip:port>` | Accepts the session ID or any current address of the client. Adds the session ID, the number of address changes, and one row per connection |
 | `client kill <id\|ip:port>` | Accepts the same. Removes the whole client with all its connections; the client comes back with its next data packet, as today |
-| `status` | New drop reason `drop.replay`, included in `DROP`. Shows the wire format. Traffic is counted on the listen address each packet really uses |
+| `status` | New drop reason `drop.replay`, included in `DROP`. Traffic is counted on the listen address each packet really uses |
 
-- The ID is written as 16 hex digits. With `--wire-format legacy`, `ID` and `CONNS` show `-`, and all commands work by address as today.
+- The ID is written as 16 hex digits.
 - `CLIENTS` in `status` counts each client once, on its most recent listen address, so that the total stays the number of clients.
 - The existing column `SESSIONS` keeps its meaning (convs) and is not the session ID.
 
@@ -45,7 +45,7 @@ CONN  ADDRESS              LISTEN             STATE   LAST RECV  RX FEC PKT  RX 
 ```text
 version    1a2b3c4d5e
 uptime     2h13m
-format     session, id 9f3c0a1be27d5846
+id         9f3c0a1be27d5846
 hopping    both, every 30-60s, 214 hops, 3 because of a dead port
 avoided    198.51.100.5:5003 (4m12s left)
 
@@ -58,7 +58,7 @@ CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  REASON  NEXT HOP  LAST 
 - States: `working`, `testing` (a new flow is being probed and the connection has no working one) and `failed` (being replaced).
 - `REASON` is why the last hop happened: `timer`, or `dead` when the port stopped working.
 - The client is where hops are decided, so only it knows the reason, the next hop time and the avoided destinations.
-- With `legacy`, it shows one connection without the hopping lines.
+- Without hopping, the `hopping` line shows `off`, and `NEXT HOP` shows `-`.
 - `client` commands stay server-only.
 
 ## 5. General Rules
@@ -71,7 +71,7 @@ CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  REASON  NEXT HOP  LAST 
 
 ## 6. Relation to Other User Stories
 
-- Replaces two decisions for the new format only: clients identified only by IP:port (`client-management-cli.md`), and `status` being server-only (`server-status-query.md`).
+- Replaces two decisions: clients identified only by IP:port (`client-management-cli.md`), and `status` being server-only (`server-status-query.md`).
 
 ## 7. Decisions
 
@@ -89,6 +89,6 @@ CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  REASON  NEXT HOP  LAST 
 - [ ] Blocking one connection turns its row to `stale` on the server, and back to `in use` after it is replaced.
 - [ ] Repeated and too old packets appear as `drop.replay` in `status` and its JSON.
 - [ ] An unknown ID or address fails with a clear error and a non-zero exit status.
-- [ ] With `legacy`, all existing commands give the same information as before, and existing JSON fields are unchanged.
+- [ ] All information the existing commands give today is still there, and existing JSON fields are unchanged.
 - [ ] `status` on a client shows each connection's ports, state, last hop with its reason, next hop, and avoided destinations, matching the log and captured packets.
 - [ ] `speederctl -h`, `README.md` and `doc/README.zh-cn.md` describe the new forms and output.

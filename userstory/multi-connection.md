@@ -52,7 +52,7 @@ Out of scope: several servers, several network interfaces at once (such as Wi-Fi
 --connections <n>     Number of parallel UDP connections, 1-16. Default: 1.
 ```
 
-- Requires `--wire-format session`; rejected with `-s`. The server needs no option and follows the client.
+- Rejected with `-s`. The server needs no option and follows the client.
 - Each connection has its own source port. Destinations are chosen at random from `--server-address`/`--server-port`, all different as long as there are enough. With `-r`, all connections go to the same server port from different source ports.
 - With `--hop-interval`, every connection hops on its own random timer, so they do not all change at once.
 
@@ -62,7 +62,7 @@ Example:
 speederv2 -c -l 127.0.0.1:3333 \
           --server-address 203.0.113.5 --server-port 5000-5099 \
           --connections 4 --hop-interval 30-60 \
-          --wire-format session -k <key> -f20:10
+          -k <key> -f20:10
 ```
 
 ### 3.2 Spreading Packets
@@ -140,7 +140,7 @@ Connections may have different delays, so packets can arrive in a different orde
 
 ## 7. Acceptance Criteria
 
-- [ ] Without `--connections`, or with 1, the client uses one connection as before.
+- [ ] Without `--connections`, or with 1, the client uses one connection.
 - [ ] With `--connections 4`, captures show 4 flows with different source ports and nearly the same number of packets, in both directions.
 - [ ] The server shows one client, and the `-r` target sees one source port for one WireGuard flow.
 - [ ] With each flow limited to a fixed rate, 4 connections reach clearly more than one; the measured numbers are documented.

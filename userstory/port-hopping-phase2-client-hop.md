@@ -39,7 +39,7 @@ Out of scope: hopping started by the server, changing the port list at runtime, 
 - Without `--hop-interval`, the client picks one destination at random at startup and leaves it only if it stops working (section 3.3).
 - The interval is at least 5 seconds. With a range, every hop uses a new random time in it. One fixed value is allowed, but is easier to recognize.
 - `both` changes the source and destination port in one step. `dst` changes the destination and tries to keep the source port. `src` keeps the destination. `dst` with only one destination is an error; `both` with one destination changes only the source port, and says so at startup.
-- These options require `--wire-format session`, and are rejected with `-s`.
+- These options are rejected with `-s`.
 - A fixed port in `--out-addr` cannot be combined with changing the source port and is rejected; port 0 is allowed.
 
 Example, matching a server with `--listen-address 203.0.113.5 --listen-port 5000-5099`:
@@ -47,7 +47,7 @@ Example, matching a server with `--listen-address 203.0.113.5 --listen-port 5000
 ```text
 speederv2 -c -l 127.0.0.1:3333 \
           --server-address 203.0.113.5 --server-port 5000-5099 \
-          --hop-interval 30-60 --wire-format session -k <key> -f20:10
+          --hop-interval 30-60 -k <key> -f20:10
 ```
 
 ### 3.2 A Hop
@@ -105,7 +105,7 @@ Hops are written to the client's log. Showing the hopping state through `speeder
 
 ## 7. Acceptance Criteria
 
-- [ ] Existing client command lines behave as before.
+- [ ] Without the new options, the client uses one connection, does not hop and sends no probes.
 - [ ] With `both`, captures show a new source and destination port after each hop, at varying times within the range. `src` and `dst` change only their part.
 - [ ] During a continuous `tools/udp_test.py` run with at least 20 hops on a link without loss, no packet is lost.
 - [ ] A WireGuard tunnel with a running TCP transfer survives the hops without a new handshake caused by them, and the WireGuard server sees no endpoint change.
