@@ -77,7 +77,7 @@ When the tunnel is idle (no data in either direction for 10 seconds), the client
 
 ### 3.5 Management
 
-Hops are written to the client's log. Showing the hopping state through `speederctl` is described in `speederctl-connections.md`; the client-side part is still a proposal.
+Hops are written to the client's log. Showing the hopping state through `speederctl` is described in `speederctl-connections.md`, for both the client and the server.
 
 ## 4. Implementation Guide
 

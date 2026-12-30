@@ -38,7 +38,7 @@ CONN  ADDRESS              LISTEN             STATE   LAST RECV  RX FEC PKT  RX 
 
 `stale` means nothing valid was received for 15 seconds, so the server does not send on it while others are in use. Counters belong to the connection index and continue across hops.
 
-## 4. Client Command (Proposed, Not Yet Agreed)
+## 4. Client Command
 
 `status` on a client-mode instance started with `--mgmt-sock` shows the client's own state, instead of the error it returns today:
 
@@ -49,13 +49,14 @@ format     session, id 9f3c0a1be27d5846
 hopping    both, every 30-60s, 214 hops, 3 because of a dead port
 avoided    198.51.100.5:5003 (4m12s left)
 
-CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  NEXT HOP  LAST RECV  TX FEC PKT  RX FEC PKT
-0     41822        198.51.100.5:5012  working  12s       31s       0.1s       30240       29860
-1     53907        198.51.100.5:5077  working  40s       8s        0.1s       30221       29871
-2     60114        198.51.100.5:5021  testing  3s        -         -          0           0
+CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  REASON  NEXT HOP  LAST RECV  TX FEC PKT  RX FEC PKT
+0     41822        198.51.100.5:5012  working  12s       timer   31s       0.1s       30240       29860
+1     53907        198.51.100.5:5077  working  40s       dead    8s        0.1s       30221       29871
+2     60114        198.51.100.5:5021  testing  3s        dead    -         -          0           0
 ```
 
 - States: `working`, `testing` (a new flow is being probed and the connection has no working one) and `failed` (being replaced).
+- `REASON` is why the last hop happened: `timer`, or `dead` when the port stopped working.
 - The client is where hops are decided, so only it knows the reason, the next hop time and the avoided destinations.
 - With `legacy`, it shows one connection without the hopping lines.
 - `client` commands stay server-only.
@@ -70,14 +71,17 @@ CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  NEXT HOP  LAST RECV  TX
 
 ## 6. Relation to Other User Stories
 
-- Replaces two decisions for the new format only: clients identified only by IP:port (`client-management-cli.md`), and, if section 4 is accepted, `status` being server-only (`server-status-query.md`).
+- Replaces two decisions for the new format only: clients identified only by IP:port (`client-management-cli.md`), and `status` being server-only (`server-status-query.md`).
 
-## 7. Open Questions
+## 7. Decisions
 
-- **Client-side `status` (section 4):** proposed by us, waiting for a decision.
+- `status` also works on a client-mode instance and shows its connections and hops (decided on 2026-12-31).
+
+## 8. Open Questions
+
 - Whether a command to hop immediately is useful, for example `speederctl hop [<conn>]`. Proposed: not in the first version.
 
-## 8. Acceptance Criteria
+## 9. Acceptance Criteria
 
 - [ ] `client show` and `client kill` find a client by session ID and by each of its current addresses, also right after a hop.
 - [ ] `client list` shows one row per client with any number of connections, and its ID does not change across hops.
@@ -86,5 +90,5 @@ CONN  SOURCE PORT  DESTINATION        STATE    LAST HOP  NEXT HOP  LAST RECV  TX
 - [ ] Repeated and too old packets appear as `drop.replay` in `status` and its JSON.
 - [ ] An unknown ID or address fails with a clear error and a non-zero exit status.
 - [ ] With `legacy`, all existing commands give the same information as before, and existing JSON fields are unchanged.
-- [ ] If section 4 is accepted: `status` on a client shows each connection's ports, state, last and next hop, and avoided destinations, matching the log and captured packets.
+- [ ] `status` on a client shows each connection's ports, state, last hop with its reason, next hop, and avoided destinations, matching the log and captured packets.
 - [ ] `speederctl -h`, `README.md` and `doc/README.zh-cn.md` describe the new forms and output.
