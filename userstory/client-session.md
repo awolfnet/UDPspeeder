@@ -84,10 +84,7 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 
 ### 3.4 Management
 
-- `client list` and `client show` keep their fields. In `session` format, `ADDRESS` and `LISTEN` are those of the most recent valid data or keepalive packet.
-- `client show` additionally shows the session ID and one row per connection: index, address, listen address, last receive time.
-- `client show` and `client kill` accept the session ID as well as a current address, because the address may change between two commands.
-- JSON output only gains fields.
+`speederctl` shows the session ID and accepts it in `client show` and `client kill`, because the address may change between two commands. See `speederctl-connections.md`.
 
 ## 4. Implementation Guide
 

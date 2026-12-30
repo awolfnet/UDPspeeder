@@ -75,6 +75,10 @@ When the tunnel is idle (no data in either direction for 10 seconds), the client
 - Every hop creates a new entry in NATs and stateful firewalls. The server's firewall or cloud security group must allow the whole port range.
 - With `dst`, a NAT may still change the source port. This is harmless, because the session ID identifies the client.
 
+### 3.5 Management
+
+Hops are written to the client's log. Showing the hopping state through `speederctl` is described in `speederctl-connections.md`; the client-side part is still a proposal.
+
 ## 4. Implementation Guide
 
 | Finding | Where | Consequence |

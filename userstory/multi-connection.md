@@ -111,7 +111,7 @@ Connections may have different delays, so packets can arrive in a different orde
 ### 3.6 Management
 
 - `speederctl client list` still shows one row per client, whatever its number of connections. `max_conn_num` counts clients, not connections, and memory use per client hardly changes.
-- `client show` lists the connections, as defined in `client-session.md`, with packets and bytes received and sent for each.
+- `client show` lists the connections with their state and counters. See `speederctl-connections.md`.
 - `status` counts each packet on the listen address it really uses.
 - The client writes per-connection counters to its log with `--report`.
 
