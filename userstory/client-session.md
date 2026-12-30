@@ -1,6 +1,6 @@
 # User Story: Client Sessions — Identify a Client by ID Instead of by Address
 
-Status: draft for review. This is the base of `connection-pool.md`.
+Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. This is the base of `connection-pool.md`.
 
 ## 1. User Story
 
@@ -105,7 +105,7 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 - `client-management-cli.md` decided that clients are identified only by IP:port and that no client ID is added. This story replaces that decision.
 - `port-hopping-phase1-multi-listen.md` requires an unchanged client to work with the server, and identifies clients by source address. Both end with this story; the listen options stay as they are.
 - `p2p-policy-based-ip-tunnel.md` needs the server to follow the client's address. Section 3.3 provides it.
-- `server-status-query.md`: packets rejected as repeated or too old get a new counter, `drop.replay`.
+- `server-status-query.md`: packets rejected as repeated or too old get a new counter, `drop.replay`, and keepalives and probes with an unknown session ID get `drop.unknown_session`. Accepted keepalives and probes are not counted as traffic.
 
 ## 6. Known Limits
 
@@ -124,15 +124,15 @@ The XOR protection is weak by design, and this was accepted (section 7):
 
 ## 8. Acceptance Criteria
 
-- [ ] Existing command lines, apart from the two removed options, work after upgrading both ends.
-- [ ] `--disable-obscure` and `--disable-checksum` are rejected with a clear error.
-- [ ] Traffic works in FEC mode 0, mode 1 and with `--disable-fec`.
-- [ ] With different keys on the two ends, packets are dropped and counted. Packets of an old version do not create a client or crash the server.
-- [ ] When the client's source port changes during a transfer, the client stays the same in `speederctl`, and the source port seen by the `-r` target does not change.
-- [ ] A late packet from an old address does not move the replies back to it.
-- [ ] A recorded packet sent again from another address is dropped, counted, and does not redirect replies.
-- [ ] A packet damaged on the way is dropped. Random and malformed packets, including valid ones with a wrong header, do not crash either end.
-- [ ] Traffic resumes after a server restart without restarting the client.
-- [ ] `client kill` works by session ID and by current address, also while packets are queued.
-- [ ] The header does not show up as constant bytes when captured packets are compared.
+- [x] Existing command lines, apart from the two removed options, work after upgrading both ends.
+- [x] `--disable-obscure` and `--disable-checksum` are rejected with a clear error.
+- [x] Traffic works in FEC mode 0, mode 1 and with `--disable-fec`.
+- [x] With different keys on the two ends, packets are dropped and counted. Packets of an old version do not create a client or crash the server.
+- [x] When the client's source port changes during a transfer, the client stays the same in `speederctl`, and the source port seen by the `-r` target does not change.
+- [x] A late packet from an old address does not move the replies back to it.
+- [x] A recorded packet sent again from another address is dropped, counted, and does not redirect replies.
+- [x] A packet damaged on the way is dropped. Random and malformed packets, including valid ones with a wrong header, do not crash either end.
+- [x] Traffic resumes after a server restart without restarting the client.
+- [x] `client kill` works by session ID and by current address, also while packets are queued.
+- [x] The header does not show up as constant bytes when captured packets are compared.
 - [ ] Non-Linux targets still build. `-h`, `README.md` and `doc/README.zh-cn.md` describe the option and the limits in section 6.

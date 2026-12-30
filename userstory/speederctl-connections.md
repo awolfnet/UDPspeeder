@@ -1,6 +1,6 @@
 # User Story: speederctl Support for Sessions and the Connection Pool
 
-Status: draft for review. Extends `client-management-cli.md` and `server-status-query.md` for the features of `client-session.md` and `connection-pool.md`. Each part is delivered together with the feature it shows.
+Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. Extends `client-management-cli.md` and `server-status-query.md` for the features of `client-session.md` and `connection-pool.md`. Each part is delivered together with the feature it shows.
 
 ## 1. User Story
 
@@ -21,7 +21,7 @@ So that I can see whether connections are replaced as planned, how traffic is sp
 | `client list` | Same rows, one per client. New columns `ID` and `CONNS` (slots in use / known). `ADDRESS` and `LISTEN` are those of the most recent valid data or keepalive packet |
 | `client show <id\|ip:port>` | Accepts the session ID or any current address of the client. Adds the session ID, the number of address changes, and one row per slot |
 | `client kill <id\|ip:port>` | Accepts the same. Removes the whole client with all its connections; the client comes back with its next data packet, as today |
-| `status` | New drop reason `drop.replay`, included in `DROP`. Traffic is counted on the listen address each packet really uses |
+| `status` | New drop reasons `drop.replay` and `drop.unknown_session`, included in `DROP`. Traffic is counted on the listen address each packet really uses |
 
 - The ID is written as 16 hex digits.
 - `CLIENTS` in `status` counts each client once, on its most recent listen address, so that the total stays the number of clients.
@@ -43,12 +43,13 @@ SLOT  ADDRESS              LISTEN             STATE   AGE  LAST RECV  RX FEC PKT
 `status` on a client-mode instance started with `--mgmt-sock` shows the client's own pool, instead of the error it returns today:
 
 ```text
-version    1a2b3c4d5e
-uptime     2h13m
-id         9f3c0a1be27d5846
-pool       3 connections, lifetime 30-60s
-replaced   214 (time 211, failed 3)
-avoided    198.51.100.5:5003 (4m12s left)
+version   1a2b3c4d5e
+started   2026-12-31 09:14:02 +0800
+uptime    2h13m
+id        9f3c0a1be27d5846
+pool      3 connections, lifetime 30-60s
+replaced  214 (time 211, failed 3)
+avoided   198.51.100.5:5003 (4m12s left)
 
 SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LIFETIME  LEFT  REPLACED  LAST RECV  TX FEC PKT  TX FEC BYTES  RX FEC PKT  RX FEC BYTES
 0     in use    41822        198.51.100.5:5012  12s  43s       31s   time      0.1s       3024        3.7M          2986        3.7M
@@ -59,7 +60,7 @@ SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LIFETIME  LEFT  REPLACED  L
 
 - One row per connection, so a slot can appear twice while its connection is being replaced. States are those of `connection-pool.md`: `testing`, `in use`, `draining`, plus `failed` for a connection that stopped working and has no successor yet.
 - `AGE` is the time since the connection was opened, `LIFETIME` the random lifetime it was given within `--conn-lifetime`, and `LEFT` the time until it is due for replacement. Without a limit, `LIFETIME` and `LEFT` show `-`. A connection that is due but still waits for its successor shows `LEFT` as `0s`; `AGE` can exceed `LIFETIME`. `REPLACED` is why its predecessor ended: `time` or `failed`, and `-` for the first connection of a slot. More reasons may be added later.
-- JSON gives `age_ms`, `lifetime_ms` and `left_ms` per connection; `lifetime_ms` and `left_ms` are `null` where the text shows `-`.
+- JSON gives `age_ms`, `lifetime_ms` and `left_ms` per connection; `lifetime_ms` and `left_ms` are `null` where the text shows `-`. `"mode": "client"` tells the reply apart from that of a server.
 - Only the client knows lifetimes, reasons and avoided destinations, because it decides about them.
 - `client` commands stay server-only.
 
@@ -85,13 +86,13 @@ SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LIFETIME  LEFT  REPLACED  L
 
 ## 9. Acceptance Criteria
 
-- [ ] `client show` and `client kill` find a client by session ID and by each of its current addresses, also right after a connection was replaced.
-- [ ] `client list` shows one row per client with any number of connections, and its ID does not change when connections are replaced.
-- [ ] `client show` lists every slot with address, listen address, state and counters; the counters add up to the client's FEC totals.
-- [ ] Blocking one connection turns its row to `stale` on the server, and back to `in use` after it is replaced.
-- [ ] Repeated and too old packets appear as `drop.replay` in `status` and its JSON.
-- [ ] On the client, `AGE` and `LEFT` match the replacements in the log. On the server, `AGE` starts again when a connection is replaced.
-- [ ] An unknown ID or address fails with a clear error and a non-zero exit status.
-- [ ] All information the existing commands give today is still there, and existing JSON fields are unchanged.
-- [ ] `status` on a client shows each connection's ports, state, age, lifetime, time left and reason, and the avoided destinations, matching the log and captured packets.
-- [ ] `speederctl -h`, `README.md` and `doc/README.zh-cn.md` describe the new forms and output.
+- [x] `client show` and `client kill` find a client by session ID and by each of its current addresses, also right after a connection was replaced.
+- [x] `client list` shows one row per client with any number of connections, and its ID does not change when connections are replaced.
+- [x] `client show` lists every slot with address, listen address, state and counters; the counters add up to the client's FEC totals.
+- [x] Blocking one connection turns its row to `stale` on the server, and back to `in use` after it is replaced.
+- [x] Repeated and too old packets appear as `drop.replay` in `status` and its JSON.
+- [x] On the client, `AGE` and `LEFT` match the replacements in the log. On the server, `AGE` starts again when a connection is replaced.
+- [x] An unknown ID or address fails with a clear error and a non-zero exit status.
+- [x] All information the existing commands give today is still there, and existing JSON fields are unchanged.
+- [x] `status` on a client shows each connection's ports, state, age, lifetime, time left and reason, and the avoided destinations, matching the log and captured packets.
+- [x] `speederctl -h`, `README.md` and `doc/README.zh-cn.md` describe the new forms and output.

@@ -1,6 +1,6 @@
 # User Story: Client Connection Pool — Parallel Connections with a Limited Lifetime
 
-Status: draft for review. Requires `port-hopping-phase1-multi-listen.md` (done) and `client-session.md`. This is the client side of port hopping (its phase 2) and also covers several parallel connections: both are one thing, a pool of connections that are replaced when their lifetime ends.
+Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. Requires `port-hopping-phase1-multi-listen.md` and `client-session.md`. This is the client side of port hopping (its phase 2) and also covers several parallel connections: both are one thing, a pool of connections that are replaced when their lifetime ends.
 
 ## 1. User Story
 
@@ -64,7 +64,7 @@ Out of scope: lifetime by traffic volume and several client IPs (section 5), sev
 - `--conn-lifetime` is at least 5 seconds. Every connection gets its own random lifetime within the range, so they do not all end at once. With a single value, the first lifetimes are staggered for the same reason; a range is harder to recognize.
 - Without `--conn-lifetime`, a connection is replaced only if it fails.
 - With `-r` or a single destination, a new connection changes only the source port.
-- A fixed port in `--out-addr` allows only one connection that is never replaced. It is rejected together with `--connections` above 1 or `--conn-lifetime`; port 0 is allowed.
+- A fixed port in `--out-addr` allows only one connection that is never probed or replaced. It is rejected together with `--connections` above 1 or `--conn-lifetime`; port 0 is allowed.
 - All four options are rejected with `-s`. The server needs no option and follows the client.
 
 Example, matching a server with `--listen-address 203.0.113.5 --listen-port 5000-5099`:
@@ -88,13 +88,13 @@ testing -> in use -> draining -> closed
 |---|---|---|---|
 | Testing | No | Yes | A probe is answered, or 5 probes 500 ms apart are not |
 | In use | Yes | Yes | Its lifetime ends or it fails, and its successor is ready |
-| Draining | No | Yes | 10 seconds have passed, or longer if `-j` or `-i` can delay packets longer |
+| Draining | No | Yes | 10 seconds have passed |
 
 Replacing a connection:
 
 1. Pick a random destination that no other connection uses, if there are enough, and that differs from the old one. Open a new socket; the system assigns a random source port.
 2. Send probes. The server answers on the same flow. Probes do not change where the server sends its replies.
-3. When an answer arrives, the new connection takes over the slot, starting with a keepalive if there is no data. The server now replies to its address. The old connection drains, so packets on the way are not lost.
+3. When an answer arrives, the new connection takes over the slot, starting with a keepalive if there is no data. The server now replies to its address. The old connection drains, so packets on the way are not lost. Packets that `-j` or `-i` still delay on either end are sent on the new connection.
 
 If the test fails, the new socket is closed, the destination is avoided for 5 minutes, and another one is tried. Meanwhile the old connection stays in use past its lifetime, so trying a blocked port does no harm. If all destinations are avoided, the one that failed longest ago is tried.
 
@@ -169,7 +169,7 @@ Build one pool on the client that handles all cases. The end of a lifetime, a fa
 | There is one `remote_fd64`, and `remote_cb` asserts that packets arrive on it | `tunnel_client.cpp` | Replace it by the pool. A second socket would abort the client today |
 | All packets of an encoder output go to one `dest_t` | the send loops in `tunnel_client.cpp` and `tunnel_server.cpp`, including the `debug_force_flush_fec` ones | Choose the connection per packet inside the loop, through one common function for both ends |
 | `conn_info_t` holds one `local_listen_fd` and one `addr` | `connection.h` | The server needs a table of up to 16 slots per client, each with address and listen socket |
-| Queued packets refer to their socket by `fd64`, and are dropped if it was closed | `my_send()`, `fd_manager` | Closing a socket is safe; draining keeps queued packets from being lost |
+| Queued packets refer to their socket by `fd64`, and are dropped if it was closed | `my_send()`, `fd_manager` | Queued packets must name their slot and find its connection when they are sent; otherwise a delay longer than the draining time loses them |
 | `new_connected_socket2()` exits the process if `bind` or the interface option fails, and startup asserts success | `common.cpp`, `tunnel_client.cpp` | When replacing a connection, a failure must log a warning and keep the old one. The interface may be down for a moment |
 | TX counters of a listen address are updated through one pointer per client, before the destination is chosen | `from_normal_to_fec()` in `misc.cpp` | FEC TX must be counted where the connection is chosen. Update section 3.3 of `server-status-query.md` accordingly |
 
@@ -200,6 +200,8 @@ With several lines, equal shares become inefficient, and delay differences grow.
 
 Decided on 2026-12-31:
 
+- The documentation recommends 4 connections and a lifetime of 30–60 seconds.
+- There is no option for a fixed range of source ports in this version, so a client behind a firewall must allow outgoing UDP from any port.
 - Hopping and parallel connections are one feature: a pool of connections with a lifetime.
 - Every working connection gets an equal share in the first version.
 - "Several connections" means several UDP flows of one client process. The packets of one FEC group are spread over them; whole groups are never assigned to one connection.
@@ -210,38 +212,33 @@ Following from the design:
 - `-r` keeps its format; new options are added instead, as in phase 1.
 - The client alone decides about replacements, at random times and without a shared schedule. A connection is tested before it replaces another.
 
-## 7. Open Questions
-
-- Recommended values for the documentation: 4 connections and a lifetime of 30–60 seconds proposed. (Hysteria 2 changes ports every 30 seconds by default, and allows 5 seconds at least.)
-- Whether a fixed range for source ports is needed, for clients behind a firewall with outgoing rules. Proposed: not in this version.
-
-## 8. Acceptance Criteria
+## 7. Acceptance Criteria
 
 Lifetime and replacement:
 
-- [ ] With `--conn-lifetime 30-60`, captures show a new source and destination port for each new connection, at varying times within the range.
-- [ ] During a continuous `tools/udp_test.py` run with at least 20 replacements on a link without loss, no packet is lost.
+- [x] With `--conn-lifetime 30-60`, captures show a new source and destination port for each new connection, at varying times within the range.
+- [x] During a continuous `tools/udp_test.py` run with at least 20 replacements on a link without loss, no packet is lost.
 - [ ] A WireGuard tunnel with a running TCP transfer survives replacements without a new handshake caused by them, and the WireGuard server sees no endpoint change.
-- [ ] With part of the ports blocked by a firewall rule, new connections to them fail the test and lose no traffic.
-- [ ] With one connection, blocking its port in either direction moves traffic to another port within about 15 seconds.
-- [ ] With only `-r`, the client uses one connection and replaces it only when it fails.
-- [ ] An idle tunnel sends no probes and replaces nothing.
-- [ ] A failed socket or bind during a replacement does not stop the client.
+- [x] With part of the ports blocked by a firewall rule, new connections to them fail the test and lose no traffic.
+- [x] With one connection, blocking its port in either direction moves traffic to another port within about 15 seconds.
+- [x] With only `-r`, the client uses one connection and replaces it only when it fails.
+- [x] An idle tunnel sends no probes and replaces nothing.
+- [x] A failed socket or bind during a replacement does not stop the client.
 
 Parallel connections:
 
-- [ ] With `--connections 4`, captures show 4 flows with different source ports and nearly the same number of packets, in both directions.
-- [ ] In mode 0, the shards of one FEC group appear on all 4 connections.
-- [ ] The server shows one client, and the `-r` target sees one source port for one WireGuard flow, also behind a NAT that changes source ports.
-- [ ] With `-f20:10` and 4 connections, blocking one of them loses no original packet on a link without other loss, and it is replaced.
-- [ ] With `-f20:10`, mode 0, full groups and 4 connections, dropping 20 consecutive packets on one of them loses no original packet; the same test with 1 connection is documented for comparison.
-- [ ] With each flow limited to a fixed rate, 4 connections reach clearly more than one; the numbers are documented.
+- [x] With `--connections 4`, captures show 4 flows with different source ports and nearly the same number of packets, in both directions.
+- [x] In mode 0, the shards of one FEC group appear on all 4 connections.
+- [x] The server shows one client, and the `-r` target sees one source port for one WireGuard flow, also behind a NAT that changes source ports.
+- [x] With `-f20:10` and 4 connections, blocking one of them loses no original packet on a link without other loss, and it is replaced.
+- [x] With `-f20:10`, mode 0, full groups and 4 connections, dropping 20 consecutive packets on one of them loses no original packet; the same test with 1 connection is documented for comparison.
+- [x] With each flow limited to a fixed rate, 4 connections reach clearly more than one; the numbers are documented.
 - [ ] TCP throughput through WireGuard is measured in mode 0 and mode 1 with 0, 10 and 50 ms delay difference, and documented.
 
 General:
 
 - [ ] Four connections with a short lifetime run for at least an hour without lost clients or growing numbers of sockets on either end.
 - [ ] Per-connection and per-listen-address counters match the captured packets.
-- [ ] CPU use with 4 connections is not noticeably higher than with 1 at the same packet rate.
-- [ ] Invalid option combinations are rejected with a clear error, in any order on the command line.
+- [x] CPU use with 4 connections is not noticeably higher than with 1 at the same packet rate.
+- [x] Invalid option combinations are rejected with a clear error, in any order on the command line.
 - [ ] IPv4 and IPv6 server addresses work. `-h`, `README.md` and `doc/README.zh-cn.md` are updated.

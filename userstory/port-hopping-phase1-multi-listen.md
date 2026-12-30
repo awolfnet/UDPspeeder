@@ -1,5 +1,7 @@
 # User Story: Port Hopping, Phase 1 — Server Listens on Multiple IPs and Ports
 
+Note: the client side is specified in `connection-pool.md`. Clients are now identified by a session ID instead of their address, see `client-session.md`.
+
 ## 1. User Story
 
 As a network administrator operating a UDPspeeder2 server,

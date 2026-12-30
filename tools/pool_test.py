@@ -639,6 +639,86 @@ def limited():
 
 
 @test
+def wrong_key():
+    """packets with another key, and damaged ones, are dropped and counted"""
+    t = Tunnel([])
+    t.client_args += ["--connections", "2"]
+    t.stop("client")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    good = cook(header(1, 0, 7, 0) + struct.pack(">IBBBB", 1, 0, 1, 0, 0) + os.urandom(100))
+    for i in range(len(good) - 1):  # without the length of the IV
+        s.sendto(good[:i] + bytes([good[i] ^ 0x10]) + good[i + 1:], ("127.0.0.1", 5000))
+    time.sleep(0.2)
+    d = t.js("server", "status")["total"]["drop"]
+    check(d["invalid"] == len(good) - 1 and not t.clients(), "%s" % d)
+    t.common[1] = "another key"
+    t.start("client")
+    traffic = Traffic(pps=100)
+    time.sleep(2)
+    traffic.finish()
+    check(not traffic.got and not t.clients(), "accepted")
+    check(t.js("server", "status")["total"]["drop"]["invalid"] > d["invalid"] + 100, "not counted")
+    t.close()
+
+
+@test
+def stale():
+    """states in speederctl while everything is blocked, and recovery when the block ends"""
+    t = Tunnel(["--connections", "2", "--conn-lifetime", "60"], listen="5000-5003")
+    traffic = Traffic(pps=100)
+    time.sleep(2)
+    for c in t.current():
+        check(c["age_ms"] + c["left_ms"] == c["lifetime_ms"], "%s" % c)
+    ipt("-A", "INPUT", "-p", "udp", "--dport", "5000:5003", "-j", "DROP")
+    time.sleep(18)
+    c = t.clients()[0]["connections"]
+    check(len(c) == 2 and all(x["state"] == "stale" for x in c), "%s" % c)
+    check(all(x["state"] == "failed" for x in t.current()), "%s" % t.current())
+    check(b"stale" in t.ctl("server", "client", "show", t.pool()["id"]).stdout, "text output")
+    ipt("-F", "INPUT")
+    begin = time.time()
+    time.sleep(12)
+    traffic.finish()
+    lost = traffic.lost(begin + 1)
+    check(not lost, "%d lost after the block" % len(lost))
+    check(all(x["state"] == "in use" for x in t.current() + t.clients()[0]["connections"]), "%s" % t.pool())
+    t.close()
+
+
+@test
+def many_clients():
+    """12 clients at the same time, each with its own identity"""
+    t = Tunnel(["--connections", "4", "--conn-lifetime", "5-6"])
+    echo = t.target
+    procs, socks = [], []
+    for i in range(12):
+        args = list(t.client_args)
+        args[args.index("127.0.0.1:3333")] = "127.0.0.1:%d" % (3400 + i)
+        procs.append(subprocess.Popen([BIN] + args + t.common, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("127.0.0.1", 3400 + i))
+        socks.append(s)
+    time.sleep(0.5)
+    want = [set() for _ in socks]
+    got = [set() for _ in socks]
+    for n in range(1500):
+        for i, s in enumerate(socks):
+            if n < 1350:
+                want[i].add(b"%d %d" % (i, n))
+                s.send(b"%d %d" % (i, n))
+        for s in select.select(socks, [], [], 0)[0]:
+            while select.select([s], [], [], 0)[0]:
+                got[socks.index(s)].add(s.recv(2000))
+        time.sleep(0.01)
+    check(got == want, "lost or mixed up: %s" % [len(w ^ g) for w, g in zip(want, got)])
+    c = t.clients()
+    check(len(c) == 12 and all(len(x["connections"]) == 4 for x in c) and len(echo.peers) == 12, "%d clients" % len(c))
+    for p in procs:
+        p.terminate()
+    t.close()
+
+
+@test
 def options():
     """invalid options are rejected, in any order"""
     c, s = ["-c", "-l", "127.0.0.1:3333"], ["-s", "-l", "127.0.0.1:5000", "-r", "127.0.0.1:7777"]

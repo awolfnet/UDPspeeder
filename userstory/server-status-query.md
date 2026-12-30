@@ -95,7 +95,7 @@ A total row sums every column of all listen addresses, including the client coun
 How traffic is assigned to a listen address:
 
 - **RX FEC**: every packet received on the listen socket that passes `de_cook` and is accepted for a client is counted on that socket. This includes packets the FEC decoder discards afterwards, exactly as in the per-client counters. Those packets are also counted in the FEC decoder counters below, so they are a subset of RX FEC, not drops.
-- **TX FEC**: every packet the FEC encoder outputs for a client is counted on the client's current listen socket at that moment. That socket is also the one written into the packet's `dest_t` at the same moment, so this is the socket the packet leaves from, even if it waits in the delay manager and the client switches meanwhile. A `sendto` failure does not uncount it, exactly as in the per-client counters.
+- **TX FEC**: every packet the FEC encoder outputs for a client is counted on the listen socket it is sent from, when it is sent. The packets of one group can leave from different listen sockets (`connection-pool.md`). A `sendto` failure does not uncount it, exactly as in the per-client counters.
 - **RX original**: a packet delivered to the `-r` target is counted on the listen socket where the FEC packet that completed it arrived. FEC groups may span listen addresses when a client switches; counting where the group completes is accepted.
 - **TX original**: a packet from the `-r` target is counted on the client's current listen socket at the time it is handed to the FEC encoder.
 
@@ -104,6 +104,7 @@ Rules for the counters:
 - Counters start at zero when the process starts and only increase. They are not reset when a client times out or is killed, so they keep the traffic of clients that are gone. This is the difference from the per-client counters of `client list`.
 - The listen-address counters are updated at the same points as the per-client `stat_t` counters, so they have the same meaning. For clients that have existed only on one listen address, their `client show` values add up to that address's counters; the totals over all listen addresses equal the totals of all traffic the server has handled since start.
 - Counting is always on, whether or not `--mgmt-sock` is given; it costs only a few additions per packet.
+- Keepalives and probes of the connection pool are neither traffic nor drops and are not counted.
 - Dropped packets are not counted in RX; they are counted only in the drop counters below.
 - With `--disable-fec` the decoder is not used, so RX original equals RX FEC and the FEC decoder counters stay 0.
 
@@ -114,9 +115,11 @@ Dropped packets are counted per listen address, as packet counts, one counter pe
 | Packet larger than `max_data_len` (truncated) | `drop.oversize` | `huge packet ... dropped` warning |
 | Fails `de_cook`: wrong key, wrong format, garbage | `drop.invalid` | `de_cook error` at debug level |
 | From a new client while `max_conn_num` clients exist | `drop.conn_limit` | `new connection ... ignored` warning |
+| Packet number already received or too old (added by `client-session.md`) | `drop.replay` | - |
+| Keepalive or probe of an unknown session (added by `client-session.md`) | `drop.unknown_session` | - |
 
 - A packet is counted under exactly one reason, the first check it fails, in the order above.
-- Received packets on a listen address = RX FEC packets + all dropped packets on it, apart from `recvfrom` errors, which have no packet and are not counted.
+- Received packets on a listen address = RX FEC packets + accepted keepalives and probes + all dropped packets on it, apart from `recvfrom` errors, which have no packet and are not counted.
 - The text table shows one `DROP` column with the sum of all reasons per listen address; `status` JSON gives each reason separately. To keep the table readable, the per-reason split appears only in JSON. (Alternative layouts are decided during implementation, as long as JSON has every reason.)
 - Drop counters follow the same rules as the traffic counters: from process start, only increase, kept after clients are removed.
 - If a later change adds a new reason for dropping a packet on a listen socket, it adds a new counter; existing counters keep their meaning.

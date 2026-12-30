@@ -111,6 +111,8 @@ repository: https://github.com/wangyu-/UDPspeeder
 
 usage:
     run as client: ./this_program -c -l local_listen_ip:local_port -r server_ip:server_port  [options]
+    run as client: ./this_program -c -l local_listen_ip:local_port --server-address ip [--server-address ip ...]
+                   --server-port port|from-to [--server-port port|from-to ...]  [options]
     run as server: ./this_program -s -l server_listen_ip:server_port -r remote_ip:remote_port  [options]
 
 common options, must be same on both sides:
@@ -119,6 +121,17 @@ main options:
     -f,--fec              x:y             forward error correction, send y redundant packets for every x packets
     --timeout             <number>        how long could a packet be held in queue before doing fec, unit: ms, default: 8ms
     --report              <number>        turn on send/recv report, and set a period for reporting, unit: s
+    --server-address      <ip>            client only. IPv4/IPv6 address of the server, no port, no brackets.
+                                          can be given multiple times. must be used with --server-port.
+    --server-port         <port|from-to>  client only. UDP port or inclusive range (e.g. 5000-5099) of the server.
+                                          can be given multiple times. must be used with --server-address.
+                                          connections go to random address x port combinations;
+                                          when both options are given, -r is optional and ignored.
+    --connections         <number>        client only. number of parallel connections to the server, 1-16, default: 1.
+                                          the packets of each fec group are spread over all of them.
+    --conn-lifetime       <min>[-<max>]   client only. replace each connection after a random time in this range,
+                                          unit: s, at least 5, e.g. 30-60. the new one has a new source port and a new
+                                          destination. default: no limit, connections are replaced only if they fail.
 advanced options:
     --mode                <number>        fec-mode,available values: 0,1; mode 0(default) costs less bandwidth,no mtu problem.
                                           mode 1 usually introduces less latency, but you have to care about mtu.
@@ -134,13 +147,13 @@ advanced options:
     -f,--fec              x1:y1,x2:y2,..  similar to -f/--fec above,fine-grained fec parameters,may help save bandwidth.
                                           example: "-f 1:3,2:4,10:6,20:10". check repo for details
     --random-drop         <number>        simulate packet loss, unit: 0.01%. default value: 0.
-    --disable-obscure     <number>        disable obscure, to save a bit bandwidth and cpu.
 developer options:
     --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you
                                           can change fec encode parameters dynamically, check readme.md in repository for
                                           supported commands.
-    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show status,
-                                          and list and disconnect clients at runtime. The socket is created with mode 0600.
+    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show the status
+                                          of a client or server, and list and disconnect clients at runtime.
+                                          The socket is created with mode 0600.
     -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax
     -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax
     --decode-buf          <number>        size of buffer of fec decoder,u nit: packet, default: 2000
@@ -192,6 +205,27 @@ log and help options:
 
 建议不要自己调整这个参数，除非是用我在`使用经验`里推荐给你的形式。
 
+#### 端口跳跃和多连接并行
+客户端可以同时使用多条 UDP 连接，并且每条连接用满一段随机时间后，换成一条源端口和目的端口都不同的新连接：
+```bash
+# 服务端：监听 100 个端口，防火墙要全部放行
+./speederv2 -s --listen-address 203.0.113.5 --listen-port 5000-5099 -r 127.0.0.1:7777 -f20:10 -k "passwd"
+
+# 客户端：4 条连接，每条用 30-60 秒后更换
+./speederv2 -c -l 127.0.0.1:3333 --server-address 203.0.113.5 --server-port 5000-5099 \
+            --connections 4 --conn-lifetime 30-60 -f20:10 -k "passwd"
+```
+- 每个 FEC 分组的包平均分到所有连接上，两个方向都是如此。这样可以避开针对单条连接的限速，单条连接上的连续丢包也只影响每个分组里的少数几个包。
+- 新连接测试通过后才替换旧连接，所以更换时不丢包，被封的端口会自动跳过。服务端后面的服务看到的源端口始终不变，WireGuard 感觉不到更换。
+- 一条连接大约 10 秒没有回应，也会被更换。不使用这些选项、只用 `-r` 时同样有效。
+- 推荐 4 条连接、`--conn-lifetime 30-60`，并使用 `--mode 0`。N 条连接中断掉一条时，y 不小于 (x+y)/N（向上取整）才能靠 FEC 全部恢复，`-f20:10` 至少需要 3 条连接。参数不够时客户端启动时会有警告。
+- 对按 IP 限速的情况没有帮助；所有连接经过的同一条线路同时丢包时也没有帮助。
+
+##### 升级
+每个包新增 18 字节的包头，里面有随机的客户端 ID，服务端靠它在任何端口上认出同一个客户端。**客户端和服务端必须一起升级**，新旧版本不能互通。原来的命令行可以继续用，只是去掉了 `--disable-obscure` 和 `--disable-checksum`。如果使用 `--mode 1`，并且线路 MTU 是 1500，隧道里的 WireGuard 接口的 MTU 最大设为 1371（IPv4）。
+
+`-k` 的异或只用来隐藏协议特征，不是加密：能抓到包的人可以算出密钥，把一个客户端的多条连接关联起来，也可以中断隧道。隧道里应当使用 WireGuard 这类自带加密的协议。
+
 #### `--fifo` option
 用fifo(命名管道)向运行中的程序发送command。例如`--fifo fifo.file`，可用的command有：
 ```
@@ -204,31 +238,32 @@ echo mode 0 > fifo.file
 可以动态改变fec编码器参数。可以从程序的log里看到command是否发送成功。
 
 #### 客户端管理：`--mgmt-sock` 和 `speederctl`
-在 Linux 服务端上，`--mgmt-sock <path>` 会打开一个本地管理 socket。`speederctl` 和 `speederv2` 一起编译，通过这个 socket 在运行中查看服务状态和已连接的客户端，或者断开某个客户端：
+在 Linux 上，`--mgmt-sock <path>` 会打开一个本地管理 socket。`speederctl` 和 `speederv2` 一起编译，通过这个 socket 在运行中查看服务端或客户端的状态和已连接的客户端，或者断开某个客户端：
 ```
 ./speederv2 -s -l0.0.0.0:4096 -r127.0.0.1:7777 -k "passwd" --mgmt-sock /run/speederv2.sock
 
 ./speederctl -S /run/speederv2.sock ping                         # 检查 socket 是否可用
 ./speederctl -S /run/speederv2.sock status                       # 版本、运行时间、每个监听地址的流量
 ./speederctl -S /run/speederv2.sock client list                  # 列出所有客户端
-./speederctl -S /run/speederv2.sock client show 203.0.113.7:51820
-./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820
+./speederctl -S /run/speederv2.sock client show 9f3c0a1be27d5846     # 按 ID 查看一个客户端和它的连接
+./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820    # 也可以用当前地址
 ./speederctl -S /run/speederv2.sock --json client list           # 输出 JSON，供脚本和监控使用
 ./speederctl --version                                           # speederctl 自己的版本
 ```
 `client list` 的输出示例：
 ```
-ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES
-203.0.113.7:51820  0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M
-192.0.2.44:60001   0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G
+ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES  ID                CONNS
+203.0.113.7:51820  0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M      9f3c0a1be27d5846  4/4
+192.0.2.44:60001   0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G      51d2e07c3b98a6f4  0/1
 2 clients (max 200)
 ```
-- 客户端用地址指定，写法和这里以及日志 `new connection from ...` 里显示的完全一样，IPv6 地址带 `[...]`。
+- `ID` 在客户端重启之前保持不变。`client show` 和 `client kill` 可以用 ID，也可以用这个客户端任意一条连接的当前地址，写法和显示的完全一样，IPv6 地址带 `[...]`。`ADDRESS` 是最近一个包的来源地址，更换连接时会变。
+- `CONNS` 是在用的和已知的连接数。`client show` 里每条连接一行，`stale` 表示 15 秒没有从它收到包。
 - `LAST RECV` 是距离收到**客户端**上一个包的时间，`-r` 目标发来的包不算。客户端断掉以后，只要目标服务还在往回发包，它的 session 就一直显得活跃，空闲超时清不掉它；`LAST RECV` 很大就说明是这样的死连接。
 - RX、TX 都是从服务端看：RX 是从客户端收到的，TX 是发给客户端的。统计的是原始包；`client show` 和 JSON 输出里还有线路上实际收发的 FEC 包数。
-- `client kill` 立即释放这个客户端的 FEC 状态、session 和 socket，用来清理死连接。它不会封禁这个地址，客户端如果继续发包，会被当作新客户端重新接入。
+- `client kill` 立即释放这个客户端的 FEC 状态、session 和 socket，用来清理死连接。它不会封禁客户端，客户端如果继续发包，会用同一个 ID 重新接入。
 - socket 的权限是 0600，只有运行 `speederv2` 的用户能用。程序退出时会删除它；程序崩溃留下的旧 socket 会在下次启动时被替换。
-- 只支持 Linux。在客户端（`-c`）实例上只有 `ping` 可用，`status` 和 `client` 命令只能在服务端用。
+- 只支持 Linux。`client` 命令只能在服务端用。
 - `speederctl` 的退出码：0 成功，1 服务端拒绝了命令，2 连接不上，3 用法错误或超时。详见 `speederctl -h`。
 
 `status` 的输出示例：
@@ -248,18 +283,35 @@ ctl version a522d4d6f1
 ```
 - 每个监听地址（IP:端口）一行，顺序和启动时一致。计数从服务端启动开始累计，客户端被移除后也不会清零，这一点和 `client list` 不同。
 - `version` 是服务端的 git commit，`ctl version` 是 `speederctl` 的，两者可能不同。
-- `DROP`：接收时丢弃的包：超过最大包长、没通过 key/校验检查（`-k` 不对或垃圾包），或者客户端数已满时新客户端发来的包。
+- `DROP`：接收时丢弃的包：超过最大包长、没通过 key/校验检查（`-k` 不对或垃圾包），客户端数已满时新客户端发来的包、重复收到的包，或者不认识的 ID 发来的包。
 - `FEC LATE`：所在 FEC 分组已经解码完成后才到达的冗余包。开启 FEC 时这是正常现象，冗余越多越大。
 - `FEC DROP`：FEC 解码器丢弃的其它包：防重放窗口内的重放包、重复包、FEC 头格式错误的包，以及无法解码或没收齐的分组里的包。这个值持续增长说明有问题，例如丢包超过了冗余能覆盖的程度。
 - `--json status` 在 `drop` 和 `fec_drop` 下分别给出每种原因，数值都是原始数字，方便脚本处理。
+
+在客户端上，`status` 显示它的每条连接：
+```
+version   1a2b3c4d5e
+started   2026-12-31 09:14:02 +0800
+uptime    2h13m
+id        9f3c0a1be27d5846
+pool      3 connections, lifetime 30-60s
+replaced  214 (time 211, failed 3)
+avoided   198.51.100.5:5003 (4m12s left)
+
+SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LIFETIME  LEFT  REPLACED  LAST RECV  TX FEC PKT  TX FEC BYTES  RX FEC PKT  RX FEC BYTES
+0     in use    41822        198.51.100.5:5012  12s  43s       31s   time      0.1s       3024        3.7M          2986        3.7M
+1     in use    53907        198.51.100.5:5077  40s  48s       8.0s  failed    0.1s       10071       12M           9957        12M
+2     in use    60114        198.51.100.5:5021  4s   53s       49s   time      0.1s       1002        1.2M          991         1.2M
+2     draining  38250        198.51.100.5:5064  51s  47s       -     time      3.8s       12820       16M           12702       16M
+```
+- `AGE` 是连接已经用了多久，`LIFETIME` 是分配给它的随机寿命，`LEFT` 是离更换还有多久，`-` 表示没有限制。隧道空闲时不更换连接，所以 `LEFT` 可能停在 0。
+- `REPLACED` 是这个位置上一条连接结束的原因：`time`（到期）或 `failed`（失效）。`draining` 是已被替换、还会继续接收 10 秒的旧连接。
+- `avoided` 列出没有回应的服务端地址，5 分钟后会再次尝试。
 
 ### 以下设置两端必须相同。 
 
 ##### `-k`选项
 指定一个字符串，server/client间所有收发的包都会被异或，改变协议特征，防止UDPspeeder的协议被运营商针对。
-
-##### `--disable-obscure`
-UDPspeeder默认情况下会对每个发出的数据包随机填充和异或一些字节(4~32字节)，这样通过抓包难以发现你发了冗余数据，防止VPS被封。这个功能只是为了小心谨慎，即使你关掉这个功能，基本上也没问题，关掉可以省一些带宽和CPU。`--disable-obscure`可以关掉这个功能。
 
 # 推荐参数
 
