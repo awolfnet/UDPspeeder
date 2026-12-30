@@ -20,7 +20,6 @@ extern int mtu_warn;
 
 extern int disable_mtu_warn;
 extern int disable_fec;
-extern int disable_checksum;
 
 extern int debug_force_flush_fec;
 
@@ -40,6 +39,10 @@ extern address_t local_addr, remote_addr;
 
 extern std::vector<address_t> listen_addr_list;  // server only: the addresses the server listens on
 extern int listen_addr_from_options;             // 1 when the list comes from --listen-address/--listen-port
+
+extern std::vector<address_t> server_addr_list;  // client only: possible destinations
+extern int pool_size;                            // client only: --connections
+extern int conn_lifetime_min, conn_lifetime_max;  // client only: --conn-lifetime in seconds, 0 means no limit
 
 extern const char *gitversion;  // defined in git_version.h, which only main.cpp includes
 
@@ -64,7 +67,8 @@ extern int manual_set_tun;
 extern int persist_tun;
 
 int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay);
-int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay);
+// listen_stat: server only, counters of the listen socket the packet arrived on
+int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay, listen_stat_t *listen_stat = 0);
 
 int delay_send(my_time_t delay, const dest_t &dest, char *data, int len);
 int print_parameter();

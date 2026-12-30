@@ -490,11 +490,11 @@ u32_t read_u32(char *p) {
 }
 
 void write_u64(char *s, u64_t a) {
-    assert(0 == 1);
+    write_u32(s, get_u64_h(a));
+    write_u32(s + sizeof(u32_t), get_u64_l(a));
 }
 u64_t read_u64(char *s) {
-    assert(0 == 1);
-    return 0;
+    return pack_u64(read_u32(s), read_u32(s + sizeof(u32_t)));
 }
 
 char *my_ntoa(u32_t ip) {
@@ -514,6 +514,12 @@ u64_t get_fake_random_number_64() {
     //}
 
     return my_random.gen64();
+}
+u64_t get_os_random_number_64() {
+    std::random_device rd;
+    u64_t r = pack_u64(rd(), rd());
+    // some old toolchains have a random_device with fixed output, two clients must not get the same number
+    return r ^ (get_current_time_us() * 0x9E3779B97F4A7C15ull);
 }
 u32_t get_fake_random_number() {
     // u32_t ret;
@@ -892,7 +898,7 @@ int new_listen_socket3(int &fd, address_t &addr) {
     return 0;
 }
 
-int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *interface_string) {
+int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *interface_string, bool exit_on_error) {
     fd = socket(addr.get_type(), SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
         mylog(log_warn, "[%s]create udp_fd error\n", addr.get_str());
@@ -900,16 +906,20 @@ int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *
     }
 
     if (bind_addr && ::bind(fd, (struct sockaddr *)&bind_addr->inner, bind_addr->get_len()) == -1) {
-        mylog(log_fatal, "socket bind error=%s\n", get_sock_error());
+        mylog(exit_on_error ? log_fatal : log_warn, "socket bind error=%s\n", get_sock_error());
         // perror("socket bind error");
-        myexit(1);
+        if (exit_on_error) myexit(1);
+        sock_close(fd);
+        return -1;
     }
 
 #ifdef __linux__
     if (interface_string && ::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, interface_string, strlen(interface_string)) < 0) {
-        mylog(log_fatal, "socket interface bind error=%s\n", get_sock_error());
+        mylog(exit_on_error ? log_fatal : log_warn, "socket interface bind error=%s\n", get_sock_error());
         // perror("socket bind error");
-        myexit(1);
+        if (exit_on_error) myexit(1);
+        sock_close(fd);
+        return -1;
     }
 #endif
 

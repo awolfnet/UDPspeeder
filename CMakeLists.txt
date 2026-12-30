@@ -21,6 +21,7 @@ set(SOURCE_FILES
         connection.cpp
         fec_manager.cpp
         misc.cpp
+        client_pool.cpp
         tunnel_client.cpp
         tunnel_server.cpp
         mgmt.cpp

@@ -1,7 +1,26 @@
 #include "tunnel.h"
+#include "client_pool.h"
+
+// send the output of the FEC encoder, one packet per connection in turn
+static void send_to_server(int out_n, char **out_arr, int *out_len, my_time_t *out_delay) {
+    if (out_n <= 0) return;
+    client_pool.on_data();
+    unsigned char slots[max_slot_num];
+    int slot_n = client_pool.get_send_slots(slots);
+    if (slot_n == 0) return;
+
+    dest_t dest;
+    dest.type = type_slot;
+    dest.cook = 1;
+    dest.session_id = client_pool.session_id;
+    dest.pkt_type = pkt_c2s_data;
+    for (int i = 0; i < out_n; i++) {
+        dest.slot = client_pool.next_slot(slots, slot_n);
+        delay_send(out_delay[i], dest, out_arr[i], out_len[i]);
+    }
+}
 
 void data_from_local_or_fec_timeout(conn_info_t &conn_info, int is_time_out) {
-    fd64_t &remote_fd64 = conn_info.remote_fd64;
     int &local_listen_fd = conn_info.local_listen_fd;
 
     char data[buf_len];
@@ -12,11 +31,6 @@ void data_from_local_or_fec_timeout(conn_info_t &conn_info, int is_time_out) {
     char **out_arr;
     int *out_len;
     my_time_t *out_delay;
-    dest_t dest;
-    dest.type = type_fd64;
-    dest.inner.fd64 = remote_fd64;
-    dest.cook = 1;
-
     if (is_time_out) {
         // fd64_t fd64=events[idx].data.u64;
         mylog(log_trace, "events[idx].data.u64 == conn_info.fec_encode_manager.get_timer_fd64()\n");
@@ -86,9 +100,7 @@ void data_from_local_or_fec_timeout(conn_info_t &conn_info, int is_time_out) {
         from_normal_to_fec(conn_info, new_data, new_len, out_n, out_arr, out_len, out_delay);
     }
     mylog(log_trace, "out_n=%d\n", out_n);
-    for (int i = 0; i < out_n; i++) {
-        delay_send(out_delay[i], dest, out_arr[i], out_len[i]);
-    }
+    send_to_server(out_n, out_arr, out_len, out_delay);
 }
 static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) {
     assert(!(revents & EV_ERROR));
@@ -101,20 +113,11 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
 static void remote_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) {
     assert(!(revents & EV_ERROR));
 
-    conn_info_t &conn_info = *((conn_info_t *)watcher->data);
+    pool_conn_t *conn = (pool_conn_t *)watcher->data;
+    conn_info_t &conn_info = client_pool.get_conn_info();
 
     char data[buf_len];
-    if (!fd_manager.exist(watcher->u64))  // fd64 has been closed
-    {
-        mylog(log_trace, "!fd_manager.exist(events[idx].data.u64)");
-        return;
-    }
-    fd64_t &remote_fd64 = conn_info.remote_fd64;
-    int &remote_fd = conn_info.remote_fd;
-
-    assert(watcher->u64 == remote_fd64);
-
-    int fd = fd_manager.to_fd(remote_fd64);
+    int fd = conn->fd;
 
     int data_len = recv(fd, data, max_data_len + 1, 0);
 
@@ -123,13 +126,15 @@ static void remote_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) 
         return;
     }
 
-    mylog(log_trace, "received data from udp fd %d, len=%d\n", remote_fd, data_len);
+    mylog(log_trace, "received data from udp fd %d, len=%d\n", fd, data_len);
     if (data_len < 0) {
         if (get_sock_errno() == ECONNREFUSED) {
-            mylog(log_debug, "recv failed %d ,udp_fd%d,errno:%s\n", data_len, remote_fd, get_sock_error());
+            // probes repeat this while the server is down, the pool reports the failed connection
+            mylog(log_debug, "recv failed %d ,udp_fd%d,errno:%s\n", data_len, fd, get_sock_error());
+            return;
         }
 
-        mylog(log_warn, "recv failed %d ,udp_fd%d,errno:%s\n", data_len, remote_fd, get_sock_error());
+        mylog(log_warn, "recv failed %d ,udp_fd%d,errno:%s\n", data_len, fd, get_sock_error());
         return;
     }
     if (!disable_mtu_warn && data_len > mtu_warn) {
@@ -141,11 +146,29 @@ static void remote_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) 
         return;
     }
 
+    session_header_t header;
+    if (get_session_header(data, data_len, header) != 0 || header.session_id != client_pool.session_id ||
+        (header.type != pkt_s2c_data && header.type != pkt_s2c_probe_reply)) {
+        mylog(log_debug, "invalid session header\n");
+        return;
+    }
+    char *payload = data + session_header_len;
+    data_len -= session_header_len;
+    conn->last_recv_time = get_current_time();
+
+    if (header.type == pkt_s2c_probe_reply) {
+        if (data_len == probe_len) client_pool.on_probe_reply(conn, read_u64(payload));
+        return;
+    }
+    conn->rx_pkt++;
+    conn->rx_byte += data_len;
+    client_pool.on_data();
+
     int out_n;
     char **out_arr;
     int *out_len;
     my_time_t *out_delay;
-    from_fec_to_normal(conn_info, data, data_len, out_n, out_arr, out_len, out_delay);
+    from_fec_to_normal(conn_info, payload, data_len, out_n, out_arr, out_len, out_delay);
 
     mylog(log_trace, "out_n=%d\n", out_n);
 
@@ -217,21 +240,15 @@ static void conn_timer_cb(struct ev_loop *loop, struct ev_timer *watcher, int re
     conn_info.conv_manager.c.clear_inactive();
     mylog(log_trace, "events[idx].data.u64==(u64_t)conn_info.timer.get_timer_fd()\n");
 
-    conn_info.stat.report_as_client();
+    if (conn_info.stat.report_as_client()) client_pool.report();
 
     if (debug_force_flush_fec) {
         int out_n;
         char **out_arr;
         int *out_len;
         my_time_t *out_delay;
-        dest_t dest;
-        dest.type = type_fd64;
-        dest.inner.fd64 = conn_info.remote_fd64;
-        dest.cook = 1;
         from_normal_to_fec(conn_info, 0, 0, out_n, out_arr, out_len, out_delay);
-        for (int i = 0; i < out_n; i++) {
-            delay_send(out_delay[i], dest, out_arr[i], out_len[i]);
-        }
+        send_to_server(out_n, out_arr, out_len, out_delay);
     }
 }
 
@@ -281,29 +298,7 @@ int tunnel_client_event_loop() {
     ev_io_init(&local_listen_watcher, local_listen_cb, local_listen_fd, EV_READ);
     ev_io_start(loop, &local_listen_watcher);
 
-    int &remote_fd = conn_info.remote_fd;
-    fd64_t &remote_fd64 = conn_info.remote_fd64;
-
-    assert(new_connected_socket2(remote_fd, remote_addr, out_addr, out_interface) == 0);
-    remote_fd64 = fd_manager.create(remote_fd);
-
-    mylog(log_debug, "remote_fd64=%llu\n", remote_fd64);
-
-    // ev.events = EPOLLIN;
-    // ev.data.u64 = remote_fd64;
-
-    // ret = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, remote_fd, &ev);
-    // if (ret!= 0) {
-    //	mylog(log_fatal,"add raw_fd error\n");
-    //	myexit(-1);
-    // }
-
-    struct ev_io remote_watcher;
-    remote_watcher.data = &conn_info;
-    remote_watcher.u64 = remote_fd64;
-
-    ev_io_init(&remote_watcher, remote_cb, remote_fd, EV_READ);
-    ev_io_start(loop, &remote_watcher);
+    client_pool.init(loop, &conn_info, remote_cb);
 
     // ev.events = EPOLLIN;
     // ev.data.u64 = delay_manager.get_timer_fd();

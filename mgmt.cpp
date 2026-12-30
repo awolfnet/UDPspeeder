@@ -15,6 +15,7 @@
 #include "log.h"
 #include "connection.h"
 #include "misc.h"
+#include "client_pool.h"
 #include "tunnel.h"
 
 char mgmt_sock_file[mgmt_sock_path_max + 1] = "";
@@ -128,6 +129,19 @@ static std::string fmt_table(const vector<vector<string> > &rows) {
 //------------------------------------------------------------------------------
 // client data
 
+// one connection slot of a client
+struct client_slot_info_t {
+    int slot;
+    std::string addr, listen;
+    bool stale;
+    u64_t age_ms, recv_idle_ms;
+    u64_t rx_fec_pkt, rx_fec_byte, tx_fec_pkt, tx_fec_byte;
+};
+
+static std::string id_to_string(u64_t id) {
+    return str_printf("%016llx", (unsigned long long)id);
+}
+
 struct client_info_t {
     std::string addr;
     std::string listen;
@@ -139,15 +153,19 @@ struct client_info_t {
     u64_t rx_pkt, rx_byte, rx_fec_pkt, rx_fec_byte;
     // TX: to the client. pkt/byte = original packets before FEC encoding, fec_* = packets on the wire.
     u64_t tx_pkt, tx_byte, tx_fec_pkt, tx_fec_byte;
+    std::string id;
+    u64_t addr_changes;
+    int conns_in_use, conns;
+    vector<client_slot_info_t> slots;
 };
 
 static u64_t elapsed(u64_t now, u64_t t) {
     return now > t ? now - t : 0;
 }
 
-static client_info_t get_client_info(const address_t &addr, conn_info_t &c, u64_t now) {
+static client_info_t get_client_info(conn_info_t &c, u64_t now) {
     client_info_t i;
-    i.addr = addr_to_string(addr);
+    i.addr = addr_to_string(c.addr);
     i.listen = addr_to_string(c.local_listen_addr);
     i.first_seen_ms = elapsed(now, c.first_seen_time);
     i.recv_idle_ms = elapsed(now, c.last_recv_time);
@@ -165,6 +183,28 @@ static client_info_t get_client_info(const address_t &addr, conn_info_t &c, u64_
     i.tx_byte = tx.input_packet_size;
     i.tx_fec_pkt = tx.output_packet_num;
     i.tx_fec_byte = tx.output_packet_size;
+
+    i.id = id_to_string(c.session_id);
+    i.addr_changes = c.addr_changes;
+    i.conns_in_use = 0;
+    for (int k = 0; k < max_slot_num; k++) {
+        const server_slot_t &s = c.slots[k];
+        if (!s.known) continue;
+        client_slot_info_t t;
+        t.slot = k;
+        t.addr = addr_to_string(s.addr);
+        t.listen = addr_to_string(s.listen_addr);
+        t.age_ms = elapsed(now, s.addr_since);
+        t.recv_idle_ms = elapsed(now, s.last_recv_time);
+        t.stale = t.recv_idle_ms >= slot_fresh_time;
+        if (!t.stale) i.conns_in_use++;
+        t.rx_fec_pkt = s.rx_pkt;
+        t.rx_fec_byte = s.rx_byte;
+        t.tx_fec_pkt = s.tx_pkt;
+        t.tx_fec_byte = s.tx_byte;
+        i.slots.push_back(t);
+    }
+    i.conns = (int)i.slots.size();
     return i;
 }
 
@@ -172,6 +212,10 @@ static client_info_t get_client_info(const address_t &addr, conn_info_t &c, u64_
 static std::string traffic_json(u64_t pkt, u64_t byte, u64_t fec_pkt, u64_t fec_byte) {
     return "{\"pkt\":" + json_u64(pkt) + ",\"byte\":" + json_u64(byte) +
            ",\"fec_pkt\":" + json_u64(fec_pkt) + ",\"fec_byte\":" + json_u64(fec_byte) + "}";
+}
+
+static std::string fec_json(u64_t fec_pkt, u64_t fec_byte) {
+    return "{\"fec_pkt\":" + json_u64(fec_pkt) + ",\"fec_byte\":" + json_u64(fec_byte) + "}";
 }
 
 static std::string client_json(const client_info_t &i) {
@@ -184,12 +228,24 @@ static std::string client_json(const client_info_t &i) {
     r += ",\"sessions\":" + json_u64(i.sessions);
     r += ",\"rx\":" + traffic_json(i.rx_pkt, i.rx_byte, i.rx_fec_pkt, i.rx_fec_byte);
     r += ",\"tx\":" + traffic_json(i.tx_pkt, i.tx_byte, i.tx_fec_pkt, i.tx_fec_byte);
-    r += "}";
+    r += ",\"id\":" + json_str(i.id);
+    r += ",\"addr_changes\":" + json_u64(i.addr_changes);
+    r += ",\"connections\":[";
+    for (size_t k = 0; k < i.slots.size(); k++) {
+        const client_slot_info_t &s = i.slots[k];
+        if (k) r += ",";
+        r += "{\"slot\":" + json_u64(s.slot) + ",\"addr\":" + json_str(s.addr) + ",\"listen\":" + json_str(s.listen) +
+             ",\"state\":" + json_str(s.stale ? "stale" : "in use") + ",\"age_ms\":" + json_u64(s.age_ms) +
+             ",\"recv_idle_ms\":" + json_u64(s.recv_idle_ms) + ",\"rx\":" + fec_json(s.rx_fec_pkt, s.rx_fec_byte) +
+             ",\"tx\":" + fec_json(s.tx_fec_pkt, s.tx_fec_byte) + "}";
+    }
+    r += "]}";
     return r;
 }
 
 static std::string client_show_text(const client_info_t &i) {
     vector<vector<string> > rows;
+    rows.push_back({"id", i.id});
     rows.push_back({"address", i.addr});
     rows.push_back({"listen", i.listen});
     rows.push_back({"first seen", fmt_duration(i.first_seen_ms)});
@@ -202,17 +258,29 @@ static std::string client_show_text(const client_info_t &i) {
     rows.push_back({"tx", str_printf("original %llu pkt / %s    fec %llu pkt / %s",
                                      (unsigned long long)i.tx_pkt, fmt_bytes(i.tx_byte).c_str(),
                                      (unsigned long long)i.tx_fec_pkt, fmt_bytes(i.tx_fec_byte).c_str())});
-    return fmt_table(rows);
+    rows.push_back({"connections", str_printf("%d in use, %d known, %llu address changes", i.conns_in_use, i.conns, (unsigned long long)i.addr_changes)});
+
+    vector<vector<string> > conns;
+    conns.push_back({"SLOT", "ADDRESS", "LISTEN", "STATE", "AGE", "LAST RECV", "RX FEC PKT", "RX FEC BYTES", "TX FEC PKT", "TX FEC BYTES"});
+    for (size_t k = 0; k < i.slots.size(); k++) {
+        const client_slot_info_t &s = i.slots[k];
+        conns.push_back({json_u64(s.slot), s.addr, s.listen, s.stale ? "stale" : "in use", fmt_duration(s.age_ms), fmt_duration(s.recv_idle_ms),
+                         json_u64(s.rx_fec_pkt), fmt_bytes(s.rx_fec_byte), json_u64(s.tx_fec_pkt), fmt_bytes(s.tx_fec_byte)});
+    }
+    return fmt_table(rows) + "\n" + fmt_table(conns);
 }
 
-// clients are looked up by the exact string address_t::to_str() prints.
+// clients are looked up by session id or by the exact string address_t::to_str() prints, for any of their connections.
 // address_t::from_str() is not used on request data because it exits the process on bad input.
-static unordered_map<address_t, conn_info_t *>::iterator find_client(const std::string &s) {
-    unordered_map<address_t, conn_info_t *>::iterator it;
-    for (it = conn_manager.mp.begin(); it != conn_manager.mp.end(); it++) {
-        if (addr_to_string(it->first) == s) return it;
+static conn_info_t *find_client(const std::string &s) {
+    for (auto it = conn_manager.mp.begin(); it != conn_manager.mp.end(); it++) {
+        conn_info_t &c = *it->second;
+        if (id_to_string(c.session_id) == s) return &c;
+        for (int k = 0; k < max_slot_num; k++) {
+            if (c.slots[k].known && addr_to_string(c.slots[k].addr) == s) return &c;
+        }
     }
-    return conn_manager.mp.end();
+    return 0;
 }
 
 //------------------------------------------------------------------------------
@@ -230,7 +298,7 @@ static std::string cmd_client_list(bool json) {
     u64_t now = get_current_time();
     vector<client_info_t> clients;
     for (auto it = conn_manager.mp.begin(); it != conn_manager.mp.end(); it++) {
-        clients.push_back(get_client_info(it->first, *it->second, now));
+        clients.push_back(get_client_info(*it->second, now));
     }
 
     if (json) {
@@ -244,34 +312,33 @@ static std::string cmd_client_list(bool json) {
     }
 
     vector<vector<string> > rows;
-    rows.push_back({"ADDRESS", "LISTEN", "FIRST SEEN", "LAST RECV", "SESSIONS", "RX PKT", "RX BYTES", "TX PKT", "TX BYTES"});
+    rows.push_back({"ADDRESS", "LISTEN", "FIRST SEEN", "LAST RECV", "SESSIONS", "RX PKT", "RX BYTES", "TX PKT", "TX BYTES", "ID", "CONNS"});
     for (size_t k = 0; k < clients.size(); k++) {
         const client_info_t &i = clients[k];
         rows.push_back({i.addr, i.listen, fmt_duration(i.first_seen_ms), fmt_duration(i.recv_idle_ms), json_u64(i.sessions),
-                        json_u64(i.rx_pkt), fmt_bytes(i.rx_byte), json_u64(i.tx_pkt), fmt_bytes(i.tx_byte)});
+                        json_u64(i.rx_pkt), fmt_bytes(i.rx_byte), json_u64(i.tx_pkt), fmt_bytes(i.tx_byte), i.id, str_printf("%d/%d", i.conns_in_use, i.conns)});
     }
     std::string r = fmt_table(rows);
     r += str_printf("%d client%s (max %d)\n", (int)clients.size(), clients.size() == 1 ? "" : "s", max_conn_num);
     return reply_ok(r);
 }
 
-static std::string cmd_client_show(bool json, const std::string &addr_str) {
-    auto it = find_client(addr_str);
-    if (it == conn_manager.mp.end()) return reply_err("no such client: " + addr_str);
-    client_info_t i = get_client_info(it->first, *it->second, get_current_time());
+static std::string cmd_client_show(bool json, const std::string &name) {
+    conn_info_t *c = find_client(name);
+    if (c == 0) return reply_err("no such client: " + name);
+    client_info_t i = get_client_info(*c, get_current_time());
     if (json) return reply_ok(client_json(i) + "\n");
     return reply_ok(client_show_text(i));
 }
 
-static std::string cmd_client_kill(bool json, const std::string &addr_str) {
-    auto it = find_client(addr_str);
-    if (it == conn_manager.mp.end()) return reply_err("no such client: " + addr_str);
-    address_t addr = it->first;
-    client_info_t i = get_client_info(addr, *it->second, get_current_time());
+static std::string cmd_client_kill(bool json, const std::string &name) {
+    conn_info_t *c = find_client(name);
+    if (c == 0) return reply_err("no such client: " + name);
+    client_info_t i = get_client_info(*c, get_current_time());
 
-    conn_manager.kill(addr);
+    conn_manager.kill(c->session_id);
 
-    mylog(log_info, "client %s killed by mgmt, rx pkt=%llu byte=%llu, tx pkt=%llu byte=%llu\n", i.addr.c_str(),
+    mylog(log_info, "client %s id %s killed by mgmt, rx pkt=%llu byte=%llu, tx pkt=%llu byte=%llu\n", i.addr.c_str(), i.id.c_str(),
           (unsigned long long)i.rx_pkt, (unsigned long long)i.rx_byte, (unsigned long long)i.tx_pkt, (unsigned long long)i.tx_byte);
 
     if (json) return reply_ok(client_json(i) + "\n");
@@ -294,6 +361,8 @@ static void add_listen_stat(listen_stat_t &a, const listen_stat_t &b) {
     a.drop_oversize += b.drop_oversize;
     a.drop_invalid += b.drop_invalid;
     a.drop_conn_limit += b.drop_conn_limit;
+    a.drop_replay += b.drop_replay;
+    a.drop_unknown_session += b.drop_unknown_session;
     a.fec_drop.late += b.fec_drop.late;
     a.fec_drop.replay += b.fec_drop.replay;
     a.fec_drop.duplicate += b.fec_drop.duplicate;
@@ -303,7 +372,7 @@ static void add_listen_stat(listen_stat_t &a, const listen_stat_t &b) {
 }
 
 static u64_t drop_sum(const listen_stat_t &s) {
-    return s.drop_oversize + s.drop_invalid + s.drop_conn_limit;
+    return s.drop_oversize + s.drop_invalid + s.drop_conn_limit + s.drop_replay + s.drop_unknown_session;
 }
 
 // all FEC decoder discards except late packets, which are normal with redundancy
@@ -321,7 +390,8 @@ static std::string listen_stat_json(u64_t clients, const listen_stat_t &s) {
     r += ",\"rx\":" + traffic_json(rx.output_packet_num, rx.output_packet_size, rx.input_packet_num, rx.input_packet_size);
     r += ",\"tx\":" + traffic_json(tx.input_packet_num, tx.input_packet_size, tx.output_packet_num, tx.output_packet_size);
     r += ",\"drop\":{\"oversize\":" + json_u64(s.drop_oversize) + ",\"invalid\":" + json_u64(s.drop_invalid) +
-         ",\"conn_limit\":" + json_u64(s.drop_conn_limit) + "}";
+         ",\"conn_limit\":" + json_u64(s.drop_conn_limit) + ",\"replay\":" + json_u64(s.drop_replay) +
+         ",\"unknown_session\":" + json_u64(s.drop_unknown_session) + "}";
     r += ",\"fec_drop\":{\"late\":" + json_u64(f.late) + ",\"replay\":" + json_u64(f.replay) +
          ",\"duplicate\":" + json_u64(f.duplicate) + ",\"malformed\":" + json_u64(f.malformed) +
          ",\"decode_failed\":" + json_u64(f.decode_failed) + ",\"incomplete\":" + json_u64(f.incomplete) + "}";
@@ -343,6 +413,104 @@ static std::string version_full() {
 
 static std::string version_short() {
     return gitversion[0] ? std::string(gitversion).substr(0, 10) : std::string("unknown");
+}
+
+static std::string fmt_wall_time(time_t t) {
+    char buf[64] = "unknown";
+    struct tm tm_buf;
+    if (t != 0 && localtime_r(&t, &tm_buf) != 0) {
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %z", &tm_buf);
+    }
+    return buf;
+}
+
+// status of a client-mode instance: its connection pool
+static std::string cmd_client_status(bool json) {
+    const client_pool_t &p = client_pool;
+    u64_t now = get_current_time();
+
+    struct row_t {
+        const pool_conn_t *c;
+        std::string state;
+    };
+    vector<row_t> conns;
+    for (int k = 0; k < pool_size; k++) {
+        const pool_slot_t &s = p.slots[k];
+        if (s.cur) conns.push_back({s.cur, s.failed ? "failed" : conn_state_str(s.cur->state)});
+        if (s.next) conns.push_back({s.next, conn_state_str(s.next->state)});
+        for (auto it = p.draining.begin(); it != p.draining.end(); it++) {
+            if ((*it)->slot == k) conns.push_back({*it, conn_state_str((*it)->state)});
+        }
+    }
+    u64_t replaced = p.replaced_num[reason_time] + p.replaced_num[reason_failed];
+    std::string lifetime = "no limit";
+    if (conn_lifetime_max != 0)
+        lifetime = conn_lifetime_min == conn_lifetime_max ? str_printf("%ds", conn_lifetime_min) : str_printf("%d-%ds", conn_lifetime_min, conn_lifetime_max);
+
+    if (json) {
+        std::string r = "{\"mode\":\"client\",\"version\":" + json_str(version_full());
+        r += ",\"start_time\":" + json_u64(p.start_wall);
+        r += ",\"uptime_ms\":" + json_u64(elapsed(now, p.start_time));
+        r += ",\"id\":" + json_str(id_to_string(p.session_id));
+        r += ",\"pool\":{\"size\":" + json_u64(pool_size) + ",\"lifetime_min_ms\":" + (conn_lifetime_max ? json_u64(conn_lifetime_min * 1000ull) : "null") +
+             ",\"lifetime_max_ms\":" + (conn_lifetime_max ? json_u64(conn_lifetime_max * 1000ull) : "null") + "}";
+        r += ",\"replaced\":{\"time\":" + json_u64(p.replaced_num[reason_time]) + ",\"failed\":" + json_u64(p.replaced_num[reason_failed]) + "}";
+        r += ",\"avoided\":[";
+        bool first = true;
+        for (size_t k = 0; k < p.avoid_until.size(); k++) {
+            if (p.avoid_until[k] <= now) continue;
+            if (!first) r += ",";
+            first = false;
+            r += "{\"addr\":" + json_str(addr_to_string(server_addr_list[k])) + ",\"left_ms\":" + json_u64(p.avoid_until[k] - now) + "}";
+        }
+        r += "],\"connections\":[";
+        for (size_t k = 0; k < conns.size(); k++) {
+            const pool_conn_t &c = *conns[k].c;
+            u64_t age = elapsed(now, c.opened);
+            bool has_left = c.lifetime != 0 && c.state != conn_draining;
+            if (k) r += ",";
+            r += "{\"slot\":" + json_u64(c.slot) + ",\"state\":" + json_str(conns[k].state) + ",\"source_port\":" + json_u64(c.source_port) +
+                 ",\"destination\":" + json_str(addr_to_string(server_addr_list[c.dest])) + ",\"age_ms\":" + json_u64(age) +
+                 ",\"lifetime_ms\":" + (c.lifetime ? json_u64(c.lifetime) : "null") +
+                 ",\"left_ms\":" + (has_left ? json_u64(elapsed(c.lifetime, age)) : "null") +
+                 ",\"replaced\":" + (c.replaced == reason_none ? "null" : json_str(conn_reason_str(c.replaced))) +
+                 ",\"recv_idle_ms\":" + (c.last_recv_time ? json_u64(elapsed(now, c.last_recv_time)) : "null") +
+                 ",\"tx\":" + fec_json(c.tx_pkt, c.tx_byte) + ",\"rx\":" + fec_json(c.rx_pkt, c.rx_byte) + "}";
+        }
+        r += "]}\n";
+        return reply_ok(r);
+    }
+
+    vector<vector<string> > head;
+    head.push_back({"version", version_short()});
+    head.push_back({"started", fmt_wall_time((time_t)p.start_wall)});
+    head.push_back({"uptime", fmt_duration(elapsed(now, p.start_time))});
+    head.push_back({"id", id_to_string(p.session_id)});
+    head.push_back({"pool", str_printf("%d connection%s, lifetime %s", pool_size, pool_size == 1 ? "" : "s", lifetime.c_str())});
+    head.push_back({"replaced", str_printf("%llu (time %llu, failed %llu)", (unsigned long long)replaced,
+                                           (unsigned long long)p.replaced_num[reason_time], (unsigned long long)p.replaced_num[reason_failed])});
+    const int max_avoided_shown = 10;
+    int avoided = 0;
+    for (size_t k = 0; k < p.avoid_until.size(); k++) {
+        if (p.avoid_until[k] <= now) continue;
+        if (++avoided > max_avoided_shown) continue;
+        head.push_back({avoided == 1 ? "avoided" : "", addr_to_string(server_addr_list[k]) + " (" + fmt_duration(p.avoid_until[k] - now) + " left)"});
+    }
+    if (avoided > max_avoided_shown) head.push_back({"", str_printf("and %d more", avoided - max_avoided_shown)});
+
+    vector<vector<string> > rows;
+    rows.push_back({"SLOT", "STATE", "SOURCE PORT", "DESTINATION", "AGE", "LIFETIME", "LEFT", "REPLACED", "LAST RECV",
+                    "TX FEC PKT", "TX FEC BYTES", "RX FEC PKT", "RX FEC BYTES"});
+    for (size_t k = 0; k < conns.size(); k++) {
+        const pool_conn_t &c = *conns[k].c;
+        u64_t age = elapsed(now, c.opened);
+        bool has_left = c.lifetime != 0 && c.state != conn_draining;
+        rows.push_back({json_u64(c.slot), conns[k].state, json_u64(c.source_port), addr_to_string(server_addr_list[c.dest]), fmt_duration(age),
+                        c.lifetime ? fmt_duration(c.lifetime) : "-", has_left ? fmt_duration(elapsed(c.lifetime, age)) : "-",
+                        conn_reason_str(c.replaced), c.last_recv_time ? fmt_duration(elapsed(now, c.last_recv_time)) : "-",
+                        json_u64(c.tx_pkt), fmt_bytes(c.tx_byte), json_u64(c.rx_pkt), fmt_bytes(c.rx_byte)});
+    }
+    return reply_ok(fmt_table(head) + "\n" + fmt_table(rows));
 }
 
 static std::string cmd_status(bool json) {
@@ -382,15 +550,9 @@ static std::string cmd_status(bool json) {
         return reply_ok(r);
     }
 
-    char started[64] = "unknown";
-    struct tm tm_buf;
-    if (start_wall != 0 && localtime_r(&start_wall, &tm_buf) != 0) {
-        strftime(started, sizeof(started), "%Y-%m-%d %H:%M:%S %z", &tm_buf);
-    }
-
     vector<vector<string> > head;
     head.push_back({"version", version_short()});
-    head.push_back({"started", started});
+    head.push_back({"started", fmt_wall_time(start_wall)});
     head.push_back({"uptime", fmt_duration(uptime_ms)});
     head.push_back({"clients", str_printf("%d (max %d)", (int)conn_manager.mp.size(), max_conn_num)});
 
@@ -424,13 +586,12 @@ static std::string handle_request(std::string line) {
     }
 
     if (cmd == "status") {
-        if (program_mode != server_mode) return reply_err("status is only available in server mode");
         if (v.size() != 2) return reply_err("usage: status");
-        return cmd_status(json);
+        return program_mode == client_mode ? cmd_client_status(json) : cmd_status(json);
     }
 
     if (cmd == "client") {
-        const char *usage = "usage: client list | client show <addr> | client kill <addr>";
+        const char *usage = "usage: client list | client show <id|addr> | client kill <id|addr>";
         if (program_mode != server_mode) return reply_err("client commands are only available in server mode");
         if (v.size() < 3) return reply_err(usage);
         const std::string &sub = v[2];

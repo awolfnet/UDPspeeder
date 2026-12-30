@@ -9,6 +9,7 @@
 #include "log.h"
 #include "packet.h"
 #include "misc.h"
+#include "client_pool.h"
 #include "crc32/Crc32.h"
 
 int iv_min = 4;
@@ -21,7 +22,6 @@ u64_t dup_packet_recv_count = 0;
 typedef u64_t anti_replay_seq_t;
 int disable_replay_filter = 0;
 
-int disable_obscure = 0;
 int disable_xor = 0;
 
 int random_drop = 0;
@@ -163,11 +163,57 @@ int send_fd(int fd, char *buf, int len, int flags) {
     return send(fd, buf, len, flags);
 }
 
+int put_session_header(char *data, int &len, const session_header_t &h) {
+    memmove(data + session_header_len, data, len);
+    data[0] = (char)h.type;
+    data[1] = (char)h.slot;
+    write_u64(data + 2, h.session_id);
+    write_u64(data + 10, h.number);
+    len += session_header_len;
+    return 0;
+}
+int get_session_header(const char *data, int len, session_header_t &h) {
+    if (len < session_header_len) return -1;
+    h.type = (unsigned char)data[0];
+    h.slot = (unsigned char)data[1];
+    h.session_id = read_u64((char *)data + 2);
+    h.number = read_u64((char *)data + 10);
+    if (h.slot >= max_slot_num || h.number >= max_packet_number) return -1;
+    return 0;
+}
+
 int my_send(const dest_t &dest, char *data, int len) {
+    int fec_len = len;  // for the counters, which do not include the session header and the cook overhead
+    int slot_fd = -1;
+    address_t *slot_addr = 0;  // server only, client sockets are connected
     if (dest.cook) {
+        session_header_t h;
+        h.type = dest.pkt_type;
+        h.slot = dest.slot;
+        h.session_id = dest.session_id;
+        // the number is assigned here and not when the packet is queued, so numbers follow the real sending order
+        if (program_mode == client_mode) {
+            h.number = client_pool.next_packet_number();
+        } else {
+            conn_info_t *conn_info = conn_manager.find(dest.session_id);
+            if (conn_info == 0) return -1;  // the client was removed while the packet was queued
+            h.number = conn_info->next_packet_number++;
+        }
+        put_session_header(data, len, h);
         do_cook(data, len);
     }
+    if (dest.type == type_slot) {
+        if (program_mode == client_mode)
+            slot_fd = client_pool.get_send_fd(dest.slot, fec_len);
+        else
+            slot_fd = conn_manager.find(dest.session_id)->get_send_fd(dest.slot, fec_len, slot_addr);
+        if (slot_fd < 0) return -1;
+    }
     switch (dest.type) {
+        case type_slot: {
+            if (slot_addr) return sendto_fd_addr(slot_fd, *slot_addr, data, len, 0);
+            return send_fd(slot_fd, data, len, 0);
+        }
         case type_fd_addr: {
             return sendto_fd_addr(dest.inner.fd, dest.inner.fd_addr.addr, data, len, 0);
             break;
@@ -265,7 +311,6 @@ int get_conv0(u32_t &conv, const char *input, int len_in, char *&output, int &le
     return 0;
 }
 int put_crc32(char *s, int &len) {
-    if (disable_checksum) return 0;
     assert(len >= 0);
     // if(len<0) return -1;
     u32_t crc32 = (u32_t)crc32_fast(s, len);
@@ -277,21 +322,19 @@ int put_crc32(char *s, int &len) {
 
 int do_cook(char *data, int &len) {
     put_crc32(data, len);
-    if (!disable_obscure) do_obscure(data, len);
+    do_obscure(data, len);
     if (!disable_xor) encrypt_0(data, len, key_string);
     return 0;
 }
 
 int de_cook(char *s, int &len) {
     if (!disable_xor) decrypt_0(s, len, key_string);
-    if (!disable_obscure) {
-        int ret = de_obscure(s, len);
-        if (ret != 0) {
-            mylog(log_debug, "de_obscure fail\n");
-            return ret;
-        }
+    int ret = de_obscure(s, len);
+    if (ret != 0) {
+        mylog(log_debug, "de_obscure fail\n");
+        return ret;
     }
-    int ret = rm_crc32(s, len);
+    ret = rm_crc32(s, len);
     if (ret != 0) {
         mylog(log_debug, "rm_crc32 fail\n");
         return ret;
@@ -299,7 +342,6 @@ int de_cook(char *s, int &len) {
     return 0;
 }
 int rm_crc32(char *s, int &len) {
-    if (disable_checksum) return 0;
     assert(len >= 0);
     len -= sizeof(u32_t);
     if (len < 0) return -1;
