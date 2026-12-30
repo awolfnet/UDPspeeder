@@ -198,7 +198,7 @@ class Traffic(threading.Thread):
         return self.lost()
 
     def lost(self, begin=0, end=1e18):
-        return [n for n, t in self.sent.items() if n not in self.got and begin <= t < end]
+        return [n for n, t in list(self.sent.items()) if n not in self.got and begin <= t < end]
 
 
 # the packet format, to craft packets

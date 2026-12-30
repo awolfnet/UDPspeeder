@@ -43,6 +43,7 @@ Results on 2026-12-30, on loopback:
 | 20% random loss in each direction, `-f20:20`, 4 connections | 0 of 15000 lost |
 | 500 packets/s allowed per flow, 1500 sent, no FEC | 1 connection: 4.9 Mbit/s. 4 connections: 14.4 Mbit/s, everything sent |
 | CPU time for 12 s at 5000 packets/s of 1200 bytes, client / server | 1 connection: 1.91 / 1.77 s. 4 connections: 2.00 / 1.77 s |
+| 4 connections, lifetime 5–10 s, 9 minutes at 1000 packets/s | 289 replacements, 0 of 550707 lost, number of sockets and memory stable |
 
 The tests were also run with AddressSanitizer and UndefinedBehaviorSanitizer. The makefile and CMake builds work on Linux.
 
