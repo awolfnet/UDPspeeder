@@ -30,13 +30,13 @@ So that I can see whether connections are replaced as planned, how traffic is sp
 Example of the slot rows in `client show` (illustrative):
 
 ```text
-SLOT  ADDRESS              LISTEN             STATE   LAST RECV  RX FEC PKT  RX FEC BYTES  TX FEC PKT  TX FEC BYTES
-0     203.0.113.7:41822    198.51.100.5:5012  in use  0.1s       30211       37.1M         29874       36.8M
-1     203.0.113.7:53907    198.51.100.5:5077  in use  0.1s       30198       37.0M         29880       36.8M
-2     203.0.113.7:60114    198.51.100.5:5003  stale   21s        8120        10.0M         8011        9.9M
+SLOT  ADDRESS              LISTEN             STATE   AGE  LAST RECV  RX FEC PKT  RX FEC BYTES  TX FEC PKT  TX FEC BYTES
+0     203.0.113.7:41822    198.51.100.5:5012  in use  12s  0.1s       30211       37.1M         29874       36.8M
+1     203.0.113.7:53907    198.51.100.5:5077  in use  40s  0.1s       30198       37.0M         29880       36.8M
+2     203.0.113.7:60114    198.51.100.5:5003  stale   55s  21s        8120        10.0M         8011        9.9M
 ```
 
-`stale` means nothing valid was received for 15 seconds, so the server does not send on it while others are in use. The server knows slots, not lifetimes. Its counters belong to the slot and continue when a connection is replaced.
+`stale` means nothing valid was received for 15 seconds, so the server does not send on it while others are in use. `AGE` is the time since the slot got its current address (`age_ms` in JSON). It starts again when the client replaces the connection, and also when a NAT changes the address. The server does not know the planned lifetime: the client alone decides about it, and sending it would only cost space in the packets. Use `status` on the client to see it. Its counters belong to the slot and continue when a connection is replaced.
 
 ## 4. Client Command
 
@@ -50,15 +50,16 @@ pool       3 connections, lifetime 30-60s
 replaced   214 (time 211, failed 3)
 avoided    198.51.100.5:5003 (4m12s left)
 
-SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LEFT  REPLACED  LAST RECV  TX FEC PKT  TX FEC BYTES  RX FEC PKT  RX FEC BYTES
-0     in use    41822        198.51.100.5:5012  12s  31s   time      0.1s       3024        3.7M          2986        3.7M
-1     in use    53907        198.51.100.5:5077  40s  8s    failed    0.1s       10071       12.4M         9957        12.3M
-2     in use    60114        198.51.100.5:5021  4s   49s   time      0.1s       1002        1.2M          991         1.2M
-2     draining  38250        198.51.100.5:5064  51s  -     time      3.8s       12820       15.8M         12702       15.6M
+SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LIFETIME  LEFT  REPLACED  LAST RECV  TX FEC PKT  TX FEC BYTES  RX FEC PKT  RX FEC BYTES
+0     in use    41822        198.51.100.5:5012  12s  43s       31s   time      0.1s       3024        3.7M          2986        3.7M
+1     in use    53907        198.51.100.5:5077  40s  48s       8s    failed    0.1s       10071       12.4M         9957        12.3M
+2     in use    60114        198.51.100.5:5021  4s   53s       49s   time      0.1s       1002        1.2M          991         1.2M
+2     draining  38250        198.51.100.5:5064  51s  47s       -     time      3.8s       12820       15.8M         12702       15.6M
 ```
 
 - One row per connection, so a slot can appear twice while its connection is being replaced. States are those of `connection-pool.md`: `testing`, `in use`, `draining`, plus `failed` for a connection that stopped working and has no successor yet.
-- `AGE` is the time since the connection was opened, `LEFT` the rest of its lifetime (`-` without a limit). `REPLACED` is why its predecessor ended: `time` or `failed`, and `-` for the first connection of a slot. More reasons may be added later.
+- `AGE` is the time since the connection was opened, `LIFETIME` the random lifetime it was given within `--conn-lifetime`, and `LEFT` the time until it is due for replacement. Without a limit, `LIFETIME` and `LEFT` show `-`. A connection that is due but still waits for its successor shows `LEFT` as `0s`; `AGE` can exceed `LIFETIME`. `REPLACED` is why its predecessor ended: `time` or `failed`, and `-` for the first connection of a slot. More reasons may be added later.
+- JSON gives `age_ms`, `lifetime_ms` and `left_ms` per connection; `lifetime_ms` and `left_ms` are `null` where the text shows `-`.
 - Only the client knows lifetimes, reasons and avoided destinations, because it decides about them.
 - `client` commands stay server-only.
 
@@ -89,7 +90,8 @@ SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LEFT  REPLACED  LAST RECV  
 - [ ] `client show` lists every slot with address, listen address, state and counters; the counters add up to the client's FEC totals.
 - [ ] Blocking one connection turns its row to `stale` on the server, and back to `in use` after it is replaced.
 - [ ] Repeated and too old packets appear as `drop.replay` in `status` and its JSON.
+- [ ] On the client, `AGE` and `LEFT` match the replacements in the log. On the server, `AGE` starts again when a connection is replaced.
 - [ ] An unknown ID or address fails with a clear error and a non-zero exit status.
 - [ ] All information the existing commands give today is still there, and existing JSON fields are unchanged.
-- [ ] `status` on a client shows each connection's ports, state, age, remaining lifetime and reason, and the avoided destinations, matching the log and captured packets.
+- [ ] `status` on a client shows each connection's ports, state, age, lifetime, time left and reason, and the avoided destinations, matching the log and captured packets.
 - [ ] `speederctl -h`, `README.md` and `doc/README.zh-cn.md` describe the new forms and output.
