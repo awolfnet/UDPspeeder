@@ -36,7 +36,7 @@ SLOT  ADDRESS              LISTEN             STATE   AGE  LAST RECV  RX FEC PKT
 2     203.0.113.7:60114    198.51.100.5:5003  stale   55s  21s        8120        10.0M         8011        9.9M
 ```
 
-`stale` means nothing valid was received for 15 seconds, so the server does not send on it while others are in use. `AGE` is the time since the slot got its current address (`age_ms` in JSON). It starts again when the client replaces the connection, and also when a NAT changes the address. The server does not know the planned lifetime: the client alone decides about it, and sending it would only cost space in the packets. Use `status` on the client to see it. Its counters belong to the slot and continue when a connection is replaced.
+`stale` means nothing valid was received for 15 seconds, so the server does not send on it while others are in use. `AGE` is the time since the slot got its current address (`age_ms` in JSON). It starts again when the client replaces the connection, and also when a NAT changes the address. The server does not know the planned lifetime: the client alone decides about it, and sending it would only cost space in the packets. Use `status` on the client to see it. The counters belong to the slot and continue when a connection is replaced.
 
 ## 4. Client Command
 
