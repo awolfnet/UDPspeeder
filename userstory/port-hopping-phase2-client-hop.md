@@ -47,7 +47,7 @@ Example, matching a server with `--listen-address 203.0.113.5 --listen-port 5000
 ```text
 speederv2 -c -l 127.0.0.1:3333 \
           --server-address 203.0.113.5 --server-port 5000-5099 \
-          --hop-interval 30-60 --wire-format session -k <new key> -f20:10
+          --hop-interval 30-60 --wire-format session -k <key> -f20:10
 ```
 
 ### 3.2 A Hop
@@ -85,7 +85,6 @@ When the tunnel is idle (no data in either direction for 10 seconds), the client
 | The client's `conn_info_t` is not tied to its socket | `tunnel_client.cpp` | FEC state and convs stay as they are during a hop |
 
 - Keeping the source port in `dst` mode: reconnect the existing socket or bind a second one to the same port; decide in the implementation plan. If it fails, use a new port and log it.
-- Randomness for ports and times comes from the operating system's generator.
 - Log each hop at info level with old and new destination, source port and reason (timer or dead port); probes only at debug level.
 
 ## 5. Decisions

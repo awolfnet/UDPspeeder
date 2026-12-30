@@ -18,13 +18,13 @@ Today the server identifies a client only by the source IP:port it sees (`conn_m
 - A new socket to the `-r` target, so a WireGuard server behind it sees the peer's endpoint change.
 - The old entry stays for at least `server_conn_timeout` (200 seconds).
 
-A packet has no field that says which client it belongs to, so this needs a new packet format. The format must also protect the ID. The current protection (`-k` XOR plus CRC32) does not: the key is repeated over every packet and can be computed from captured traffic. Someone who has it could send a packet with another client's ID and have the server's replies redirected to themselves.
+A packet has no field that says which client it belongs to, so this needs a new packet format. It keeps the current protection of packets (`-k` XOR, random obscuring, CRC32) and only adds a header.
 
 ### Scope
 
-In scope: the new packet format, its encryption, session lookup on the server, following a client whose address changes, and `speederctl` output.
+In scope: the new packet header, session lookup on the server, following a client whose address changes, and `speederctl` output.
 
-Out of scope: opening more than one connection or changing ports on purpose (the two stories above); per-client keys or access control; hiding the server's IP address.
+Out of scope: opening more than one connection or changing ports on purpose (the two stories above); encryption (see section 7), per-client keys or access control; hiding the server's IP address.
 
 ### Terms
 
@@ -43,31 +43,30 @@ Out of scope: opening more than one connection or changing ports on purpose (the
 ```
 
 - `legacy` is today's format. Without the option, nothing changes, on the wire or in behavior.
-- Both ends must use the same value. A server uses one format for all its clients. Packets in the other format fail the check and are dropped as `drop.invalid`.
-- The server does not accept both formats at once. If it did, an attacker could simply use the weaker one. To migrate step by step, run a second server process on other ports.
-- `session` requires `-k` with at least 16 characters. Together with `--disable-xor`, `--disable-obscure` or `--disable-checksum` it is rejected with a clear error.
-- **Use a new `-k` when switching.** A key that was used with `legacy` may already have been recovered from captured traffic, and would then open the new format too. The documentation must say this clearly.
+- Both ends must use the same value. A server uses one format for all its clients. A `session` server drops `legacy` packets as `drop.invalid`. A `legacy` server cannot recognize `session` packets if the key is the same: no data gets through, but it may create an unusable client entry, which times out.
+- The server does not accept both formats at once; it cannot tell them apart reliably. To migrate step by step, run a second server process on other ports.
+- The existing `-k` can stay in use. Without `-k` (or with `--disable-xor`), `session` works but logs a warning, because anyone can then read and forge the ID.
+- `--disable-obscure` and `--disable-checksum` are rejected with `session`. Without obscuring, the ID would be the same bytes in every packet; without the checksum, a damaged packet could be taken for another client's.
 
 ### 3.2 Packet Format
 
 ```text
-nonce (24) | encrypted: type (1) | connection index (1) | session ID (8) | packet number (8) | payload | padding (0-32) | padding length (1) | tag (16)
+type (1) | connection index (1) | session ID (8) | packet number (8) | payload | CRC32 (4) | random IV (4-32) | IV length (1)
 ```
 
-- Encryption is XChaCha20-Poly1305 with a new random nonce for every packet. It replaces the XOR, the obscuring and the CRC32.
-- Everything except the nonce is encrypted, including the session ID. A visible ID would let an observer link all ports and connections of a client.
-- The two directions use different keys, both derived from `-k`, so a packet cannot be reflected back to its sender.
+- The 18-byte header is new. The rest is what `do_cook()` does today: CRC32 over header and payload, XOR with the random IV, XOR with `-k`.
 - The payload of a data packet is exactly what the FEC encoder outputs today. FEC itself does not change.
-- The packet number starts at 0 for a new session and increases by one for every packet the client sends, over all its connections.
-- Types: data, keepalive (no payload), probe and probe reply. The last three are used by the two following stories. Unknown types are dropped.
+- The packet number starts at 0 for a new session and increases by one for every packet the client sends, over all its connections. The server numbers its packets too, but the client does not check them.
+- Types: data, keepalive (no payload), probe and probe reply. The last three are used by the two following stories. The two directions use different type values, so a packet sent back to its sender is dropped. Unknown types are dropped.
+- A connection index above 15 or a packet number of 2^48 or more is invalid. Together with the type, this filters out `legacy` packets that carry the same `-k`.
 
 Size compared with today:
 
 | | legacy | session |
 |---|---|---|
-| Added to each packet, on top of the 8-byte FEC header | 9–37 bytes | 59–91 bytes |
-| Largest IPv4 packet with the default `--mtu 1250`, mode 0 | 1323 | 1377 |
-| Largest WireGuard MTU that avoids fragmentation in mode 1, on a 1500-byte IPv4 path | 1389 | 1335 |
+| Added to each packet, on top of the 8-byte FEC header | 9–37 bytes | 27–55 bytes |
+| Largest IPv4 packet with the default `--mtu 1250`, mode 0 | 1323 | 1341 |
+| Largest WireGuard MTU that avoids fragmentation in mode 1, on a 1500-byte IPv4 path | 1389 | 1371 |
 
 Mode 0 splits data into shards of at most `--mtu`, so the default works. Mode 1 does not split, so the WireGuard MTU may have to be lowered.
 
@@ -98,17 +97,14 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 |---|---|---|
 | A conv's socket finds its client through the stored source address, with an `assert` that it exists | `server_clear_function()` in `connection.cpp`, `data_from_remote_or_fec_timeout_or_conn_timer()` in `tunnel_server.cpp` | Must use a key that does not change, or the server aborts after the first address change |
 | Packets are encoded in `my_send()`, after the delay manager, with global state only | `packet.cpp` | `dest_t` must say which session and connection a packet belongs to. Use IDs, not pointers: a client can be removed while its packets are queued. Assign the packet number here, so that numbers follow the real sending order |
-| Send buffers have 100 spare bytes | `delay_manager_t::add()` | The maximum of 91 added bytes fits; add a compile-time check |
-| Random numbers come from `mt19937` seeded with one 32-bit value | `my_random_t` in `common.cpp` | Not usable for nonces or session IDs. Use the operating system's generator |
-| The startup log prints the full command line, including `-k`, at info level | `process_arg()` in `misc.cpp` | Mask the key in `session` format, as its secrecy now matters |
+| Send buffers have 100 spare bytes | `delay_manager_t::add()` | The maximum of 55 added bytes fits; add a compile-time check |
+| Random numbers come from `mt19937` seeded with one 32-bit value | `my_random_t` in `common.cpp` | Good enough for the IV, as today, but not for session IDs. Take those from the operating system's generator |
 
 ### 4.2 General
 
 - No threads; keep the libev loop.
-- Take the cipher from a small, established library that can be put into the source tree like `libev`, such as Monocypher. Do not write our own. Check its license when it is added.
+- Reuse `do_cook()` and `de_cook()` unchanged; add and remove the header around them. No new library is needed.
 - Keep the `legacy` code path as it is, keyed by address.
-- Derive the two keys from `-k` with a cryptographic hash and a different label for each direction. A short or guessable `-k` can still be found by trying candidates offline, so the documentation recommends a random one, such as 32 random hex characters.
-- Measure CPU use of both formats on the target devices before release.
 
 ## 5. Relation to Other User Stories
 
@@ -118,26 +114,29 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 
 ## 6. Known Limits
 
-- All clients share one `-k`. Anyone who has it can act as a client. An ID separates clients; it does not authenticate them individually.
-- Someone who recorded a packet of a session the server no longer knows can send it again and create an unused client entry until it times out. They cannot read or inject data.
-- An attacker on the path who forwards a fresh packet from their own address before the original arrives can draw the replies until the client's next packet. They only get encrypted data. WireGuard has the same property.
+The XOR protection is weak by design, and this was accepted (section 7):
 
-## 7. Open Questions
+- `-k` can be computed from captured traffic. Someone who has it can read the session ID, link all ports and connections of a client, and forge packets with that ID. A forged packet can redirect the server's replies to them, or use a high packet number so that the client's real packets are rejected as too old.
+- What they get is still encrypted by WireGuard. The damage is an interrupted tunnel, not readable data. Restarting the client gives it a new ID.
+- The packet number stops only plain resending of recorded packets by someone without the key.
+- A recorded packet of a session the server no longer knows can create an unused client entry until it times out, as today.
+- All clients share one `-k`. An ID separates clients; it does not authenticate them.
 
-- **Protection of the new format.** Proposed: XChaCha20-Poly1305, as above. The alternative is to keep XOR and CRC32 and only add the ID and packet number (18 bytes). It costs less space, but anyone who recovers `-k` from captured traffic can take over another client's return traffic. WireGuard's content stays safe either way.
-- Default padding range (proposed 0–32 bytes, similar to today's length variation) and whether to make it configurable.
+## 7. Decisions
+
+- The packet format keeps XOR and CRC32, and only the header is added (decided on 2026-12-31). XChaCha20-Poly1305 was proposed as well: it would prevent forged IDs, but add 59–91 bytes per packet and need a new `-k`. Encryption can be added later as another `--wire-format` value.
+- `legacy` stays the default.
 
 ## 8. Acceptance Criteria
 
 - [ ] Without `--wire-format`, the packets and the behavior are the same as before, and old and new versions work together.
 - [ ] With `session` on both ends, traffic works in FEC mode 0, mode 1 and with `--disable-fec`.
-- [ ] With different formats or keys on the two ends, packets are dropped and counted; nothing crashes.
+- [ ] With different keys on the two ends, or a `legacy` client and a `session` server, packets are dropped and counted. With a `session` client and a `legacy` server, no data gets through. Nothing crashes in any combination.
 - [ ] When the client's source port changes during a transfer, the client stays the same in `speederctl`, and the source port seen by the `-r` target does not change.
 - [ ] A late packet from an old address does not move the replies back to it.
 - [ ] A recorded packet sent again from another address is dropped, counted, and does not redirect replies.
-- [ ] A modified packet is dropped. Random and malformed packets do not crash either end.
+- [ ] A packet damaged on the way is dropped. Random and malformed packets, including valid ones with a wrong header, do not crash either end.
 - [ ] Traffic resumes after a server restart without restarting the client.
 - [ ] `client kill` works by session ID and by current address, also while packets are queued.
-- [ ] No session ID or other fixed value is visible in captured packets.
-- [ ] The key does not appear in the log in `session` format.
-- [ ] Non-Linux targets still build. `-h`, `README.md` and `doc/README.zh-cn.md` describe the option and the need for a new key.
+- [ ] The header does not show up as constant bytes when captured packets are compared.
+- [ ] Non-Linux targets still build. `-h`, `README.md` and `doc/README.zh-cn.md` describe the option and the limits in section 6.

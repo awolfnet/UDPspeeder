@@ -60,7 +60,7 @@ Example:
 speederv2 -c -l 127.0.0.1:3333 \
           --server-address 203.0.113.5 --server-port 5000-5099 \
           --connections 4 --hop-interval 30-60 \
-          --wire-format session -k <new key> -f20:10
+          --wire-format session -k <key> -f20:10
 ```
 
 ### 3.2 Spreading Packets
