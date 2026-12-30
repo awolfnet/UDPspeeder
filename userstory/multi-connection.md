@@ -28,7 +28,7 @@ How this story meets the goals:
 | 2. Splitting packets | In FEC mode 0, upper-layer packets are cut into shards, and the shards of one group go to different connections | Mode 1 spreads whole packets but never cuts them |
 | 3. Consecutive loss | A burst on one connection is spread over several FEC groups (section 3.2) | No help if one congested link drops packets of all connections at the same time |
 | 4. Throughput | Up to the sum of the limits of the connections | See the next table |
-| 5. Load balancing | Packets are given to the working connections in turn, so each carries the same share; a failed one gets none (sections 3.2 and 3.4) | A slow or lossy connection that still works keeps its full share (section 5) |
+| 5. Load balancing | Packets are given to the working connections in turn, so each carries the same share; a failed one gets none (sections 3.2 and 3.4) | A slow or lossy connection that still works keeps its full share (section 6) |
 
 When throughput improves and when it does not:
 
@@ -42,7 +42,7 @@ When throughput improves and when it does not:
 
 In scope: several connections of one client to one server, in both directions.
 
-Out of scope: several servers, several network interfaces at once (such as Wi-Fi plus mobile data), weights by speed, sending copies of a packet on more than one connection.
+Out of scope: several servers, several client IP addresses or network interfaces at once (see section 5), weights by speed, sending copies of a packet on more than one connection.
 
 ## 3. Workflow
 
@@ -127,18 +127,36 @@ Connections may have different delays, so packets can arrive in a different orde
 - A connection index above 15 is dropped as malformed.
 - Test with different delays and loss per connection, for example `tc netem` with filters on the port.
 
-## 5. Decisions
+## 5. Possible Later Extension: Several IP Addresses
+
+Not required for this version, but the design must not prevent it. Checked on 2026-12-31:
+
+| Case | Status |
+|---|---|
+| Server with several IPs | Covered by this version: `--listen-address` on the server and `--server-address` on the client can be given several times. All addresses must reach the same server process, because the FEC state is kept there |
+| Client with several IPs, for example two lines | The packet format and the server need no change. A client is identified by its session ID, and each connection has its own index and its own address on the server, whatever its IP or address family |
+
+What a later story would have to add for several client IPs:
+
+- A client option for several source addresses or interfaces, and a rule for assigning connections to them. `--out-addr` and `--out-interface` accept only one today. The operating system also needs a route for each source address.
+- With several server IPs, a rule that spreads connections evenly over the IPs. This version picks destinations at random, so several connections may share an IP.
+- Unequal shares. Lines with different speed or loss make equal shares inefficient.
+- A closer look at reordering. Different lines can differ much more in delay than ports on one line. The limits are the decoder buffer (about 130 ms at 15000 packets per second, adjustable with `--decode-buf`) and the window for packet numbers (8192 packets, about 550 ms at the same rate).
+
+To keep this possible, the implementation must not assume that all connections of a client share one source IP, one address family or one listen address.
+
+## 6. Decisions
 
 - "Several connections" means several UDP flows of one client process (confirmed on 2026-12-31).
 - The goals in section 1 were set on 2026-12-31. Because of goals 2 and 3, the packets of one FEC group are spread over the connections; whole groups are never assigned to one connection.
 - The first version gives every working connection an equal share (decided on 2026-12-31). Moving traffic away from connections with more loss is left for later, after measuring the first version. It needs the receiver to report the loss of each connection to the sender, in both directions.
 - One FEC encoder and decoder for all connections, not one per connection.
 
-## 6. Open Questions
+## 7. Open Questions
 
 - The maximum of 16 connections, and 4 as the recommended value.
 
-## 7. Acceptance Criteria
+## 8. Acceptance Criteria
 
 - [ ] Without `--connections`, or with 1, the client uses one connection.
 - [ ] With `--connections 4`, captures show 4 flows with different source ports and nearly the same number of packets, in both directions.
