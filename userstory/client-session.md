@@ -1,6 +1,6 @@
 # User Story: Client Sessions — Identify a Client by ID Instead of by Address
 
-Status: draft for review. This is the common base of `port-hopping-phase2-client-hop.md` and `multi-connection.md`; both need it.
+Status: draft for review. This is the base of `connection-pool.md`.
 
 ## 1. User Story
 
@@ -24,15 +24,16 @@ A packet has no field that says which client it belongs to, so this needs a new 
 
 In scope: the new packet header, session lookup on the server, following a client whose address changes, and `speederctl` output.
 
-Out of scope: opening more than one connection or changing ports on purpose (the two stories above); encryption (see section 7), per-client keys or access control; hiding the server's IP address.
+Out of scope: opening more than one connection or replacing connections (`connection-pool.md`); encryption (see section 7), per-client keys or access control; hiding the server's IP address.
 
 ### Terms
 
 | Term | Meaning |
 |---|---|
 | Session | One running client process, identified by a random 64-bit session ID. Not to be confused with a conv, which older stories also call a session |
-| Connection | One UDP flow of a session: a client socket and the server address it sends to. Numbered by a connection index, 0–15 |
-| Connection address | The source IP:port the server sees for a connection, plus the listen socket its packets arrive on |
+| Connection | One UDP flow of a session: a client socket and the server address it sends to |
+| Slot | A place for a connection, numbered 0–15. When a connection is replaced, the new one takes over its slot |
+| Connection address | The source IP:port the server sees for a slot, plus the listen socket its packets arrive on |
 
 ## 3. Workflow
 
@@ -47,14 +48,14 @@ Out of scope: opening more than one connection or changing ports on purpose (the
 ### 3.2 Packet Format
 
 ```text
-type (1) | connection index (1) | session ID (8) | packet number (8) | payload | CRC32 (4) | random IV (4-32) | IV length (1)
+type (1) | slot (1) | session ID (8) | packet number (8) | payload | CRC32 (4) | random IV (4-32) | IV length (1)
 ```
 
 - The 18-byte header is new. The rest is what `do_cook()` does today: CRC32 over header and payload, XOR with the random IV, XOR with `-k`.
 - The payload of a data packet is exactly what the FEC encoder outputs today. FEC itself does not change.
 - The packet number starts at 0 for a new session and increases by one for every packet the client sends, over all its connections. The server numbers its packets too, but the client does not check them.
-- Types: data, keepalive (no payload), probe and probe reply. The last three are used by the two following stories. The two directions use different type values, so a packet sent back to its sender is dropped. Unknown types are dropped.
-- A connection index above 15 or a packet number of 2^48 or more is invalid. Together with the type, this filters out packets of an old version with the same `-k`.
+- Types: data, keepalive (no payload), probe and probe reply. The last three are used by `connection-pool.md`. The two directions use different type values, so a packet sent back to its sender is dropped. Unknown types are dropped.
+- A slot above 15 or a packet number of 2^48 or more is invalid. Together with the type, this filters out packets of an old version with the same `-k`.
 
 Size compared with today:
 
@@ -71,12 +72,12 @@ Mode 0 splits data into shards of at most `--mtu`, so the default works. Mode 1 
 - A valid data packet with an unknown session ID creates a client, subject to `max_conn_num`, as an unknown address does today. There is no handshake. A keepalive or probe with an unknown ID is ignored.
 - Later packets with the same ID belong to that client, whatever address or listen socket they arrive from.
 - The server drops packets whose number was already received or is too old (window: 8192 packets, the size WireGuard uses). Without this, someone could record a packet, send it again from their own address, and draw the replies to themselves.
-- A data or keepalive packet with a higher number than any earlier one on that connection makes its source address and listen socket the current connection address. Replies go there. A late packet from an old address is still decoded, but does not move the address back.
+- A data or keepalive packet with a higher number than any earlier one of that slot makes its source address and listen socket the slot's current address. Replies go there. A late packet from an old address is still decoded, but does not move the address back.
 - The FEC state, the convs and the sockets to the `-r` target are kept when the address changes. WireGuard behind the server sees nothing.
 - If the server restarts or removes a client, the next data packet creates it again, without a client restart.
 - If the client restarts, it uses a new random ID and is a new client. The old one times out as today.
 
-This also covers a client whose NAT mapping changes or that moves between Wi-Fi and mobile data, even without port hopping. On a network change the existing client socket may stop working locally; replacing it belongs to the port hopping story.
+This also covers a client whose NAT mapping changes or that moves between Wi-Fi and mobile data, even without a planned replacement. On a network change the existing client socket may stop working locally; replacing it belongs to `connection-pool.md`.
 
 ### 3.4 Management
 
