@@ -10,15 +10,16 @@
 
 client_pool_t client_pool;
 
-const u64_t idle_time = 10 * 1000;             // no data for this long: the tunnel is idle, nothing is probed or replaced
-const int probe_num = 5;                       // a check fails if this many probes get no answer
-const u64_t probe_interval = 500;              // between the probes of one check
-const u32_t check_interval_min = 3 * 1000;     // between two checks of a connection in use
-const u32_t check_interval_max = 7 * 1000;
+const u64_t idle_time_min = 10 * 1000;         // no data for this long: the tunnel is idle, nothing is probed or replaced
+const u64_t keepalive_interval = 5 * 1000;     // on connections that only receive. the server uses a slot for 15 s after hearing from it
 const u64_t drain_time = 10 * 1000;
 const u64_t avoid_time = 5 * 60 * 1000;        // a destination that failed a test is avoided for this long
 const u64_t attempt_interval = 5 * 1000;       // at most one replacement attempt per slot in this time
 const double tick_interval = 0.1;              // seconds
+
+static u64_t random_check_wait() {
+    return random_between(probe_wait_min * 1000, probe_wait_max * 1000);
+}
 
 const char *conn_state_str(conn_state_t s) {
     static const char *str[] = {"testing", "in use", "draining"};
@@ -41,6 +42,8 @@ void client_pool_t::init(struct ev_loop *loop, conn_info_t *conn_info, void (*re
     start_wall = time(0);
     start_time = get_current_time();
     session_id = get_os_random_number_64();
+    // a check that is due must be able to finish before the tunnel counts as idle
+    idle_time = max(idle_time_min, (u64_t)probe_wait_max * 1000 + (u64_t)probe_count * probe_interval + 500);
     avoid_until.assign(server_addr_list.size(), 0);
     replaceable = !(out_addr && out_addr->get_port() != 0);  // a second socket cannot use the same fixed port
 
@@ -98,6 +101,8 @@ pool_conn_t *client_pool_t::open_conn(int slot, conn_end_reason_t replaced, bool
     c->fd64 = fd_manager.create(fd);
     c->replaced = replaced;
     c->opened = get_current_time();
+    c->key_number = next_key_number++;
+    c->check_wait = random_check_wait();
     if (conn_lifetime_max != 0) c->lifetime = random_between(conn_lifetime_min * 1000, conn_lifetime_max * 1000);
 
     address_t::storage_t local_in = {0};
@@ -134,11 +139,14 @@ int client_pool_t::get_send_slots(unsigned char *out) {
     return n;
 }
 
-int client_pool_t::get_send_fd(int slot, int len) {
+int client_pool_t::get_send_fd(int slot, int len, u16_t &key_number) {
     pool_conn_t *c = slots[slot].cur;
     if (c == 0) return -1;
     c->tx_pkt++;
     c->tx_byte += len;
+    c->last_send_time = get_current_time();
+    if (c->unconfirmed_since == 0) c->unconfirmed_since = c->last_send_time;
+    key_number = c->key_number;
     return c->fd;
 }
 
@@ -150,7 +158,14 @@ void client_pool_t::send_control(pool_conn_t *c, pkt_type_t type, char *data, in
     dest.session_id = session_id;
     dest.pkt_type = type;
     dest.slot = c->slot;
+    dest.key_number = c->key_number;
     delay_send(0, dest, data, len);
+}
+
+void client_pool_t::send_keepalive(pool_conn_t *c) {
+    char data[1];  // no payload
+    c->last_send_time = get_current_time();
+    send_control(c, pkt_c2s_keepalive, data, 0);
 }
 
 void client_pool_t::start_check(pool_conn_t *c, u64_t now) {
@@ -161,7 +176,7 @@ void client_pool_t::start_check(pool_conn_t *c, u64_t now) {
 
 int client_pool_t::run_check(pool_conn_t *c, u64_t now) {
     if (now < c->probe_time) return 0;
-    if (c->probe_cnt == probe_num) return -1;
+    if (c->probe_cnt == probe_count) return -1;
     if (c->probe_cnt == 0) start_check(c, now);
     char data[probe_len];
     write_u64(data, c->probe_token);
@@ -172,23 +187,36 @@ int client_pool_t::run_check(pool_conn_t *c, u64_t now) {
     return 0;
 }
 
-void client_pool_t::on_probe_reply(pool_conn_t *c, u64_t token) {
-    if (c->probe_cnt == 0 || token != c->probe_token) return;  // late reply of an earlier check
-    u64_t now = get_current_time();
+// the connection works in both directions
+void client_pool_t::on_confirmed(pool_conn_t *c) {
+    c->last_confirmed = get_current_time();
+    c->unconfirmed_since = 0;
+    c->check_wait = random_check_wait();
     c->probe_cnt = 0;
-    c->probe_time = now + random_between(check_interval_min, check_interval_max);
-    avoid_until[c->dest] = 0;
 
     pool_slot_t &s = slots[c->slot];
-    if (c == s.next) {
-        take_over(s, now);
-    } else if (c == s.cur && s.failed) {
+    if (c == s.cur && s.failed) {
         mylog(log_info, "slot %d: connection from port %d works again\n", c->slot, c->source_port);
         s.failed = 0;
     }
 }
 
-// the tested connection takes over the slot
+void client_pool_t::on_probe_reply(pool_conn_t *c, u64_t token) {
+    if (c->probe_cnt == 0 || token != c->probe_token) return;  // late reply of an earlier check
+    avoid_until[c->dest] = 0;
+    on_confirmed(c);
+    pool_slot_t &s = slots[c->slot];
+    if (c == s.next) take_over(s, get_current_time());
+}
+
+bool client_pool_t::all_failed() {
+    for (int i = 0; i < pool_size; i++) {
+        if (slots[i].cur && !slots[i].failed) return false;
+    }
+    return true;
+}
+
+// the new connection takes over the slot
 void client_pool_t::take_over(pool_slot_t &s, u64_t now) {
     pool_conn_t *c = s.next, *old = s.cur;
     s.next = 0;
@@ -207,7 +235,7 @@ void client_pool_t::take_over(pool_slot_t &s, u64_t now) {
     } else {
         mylog(log_info, "slot %d: new connection from port %d to %s\n", c->slot, c->source_port, to);
     }
-    send_control(c, pkt_c2s_keepalive, to, 0);  // moves the server's replies to the new connection, even without data
+    send_keepalive(c);  // moves the server's replies to the new connection, even without data
 }
 
 void client_pool_t::tick() {
@@ -223,7 +251,7 @@ void client_pool_t::tick() {
     if (!now_active) {
         if (active) {  // stop running checks and tests, without a result
             for (int i = 0; i < pool_size; i++) {
-                if (slots[i].cur) slots[i].cur->probe_cnt = 0;
+                if (slots[i].cur) slots[i].cur->probe_cnt = slots[i].cur->unconfirmed_since = 0;
                 if (slots[i].next) close_conn(slots[i].next);
                 slots[i].next = 0;
             }
@@ -231,20 +259,19 @@ void client_pool_t::tick() {
         active = 0;
         return;
     }
-    if (!active) {  // check all connections soon, NAT entries may be gone
-        for (int i = 0; i < pool_size; i++) {
-            if (slots[i].cur) slots[i].cur->probe_time = now + random_between(0, 500);
-        }
-        active = 1;
-    }
+    active = 1;
 
     for (int i = 0; i < pool_size; i++) {
         pool_slot_t &s = slots[i];
-        if (s.cur && !s.failed && run_check(s.cur, now) != 0) {
+        bool check = s.cur && !s.failed &&
+                     (s.cur->probe_cnt != 0 || (s.cur->unconfirmed_since != 0 && now - s.cur->unconfirmed_since >= s.cur->check_wait));
+        if (check && run_check(s.cur, now) != 0) {
             s.failed = 1;  // probe_cnt stays, a late reply still counts
             mylog(log_warn, "slot %d: no answer on connection from port %d to %s, replacing it\n", i, s.cur->source_port, server_addr_list[s.cur->dest].get_str());
             avoid_until[s.cur->dest] = now + avoid_time;
         }
+        // needs no answer
+        if (s.cur && s.cur->last_recv_time > s.cur->last_send_time && now - s.cur->last_send_time >= keepalive_interval) send_keepalive(s.cur);
         if (s.next && run_check(s.next, now) != 0) {
             mylog(log_info, "slot %d: test of port %d to %s failed\n", i, s.next->source_port, server_addr_list[s.next->dest].get_str());
             avoid_until[s.next->dest] = now + avoid_time;
@@ -262,7 +289,11 @@ void client_pool_t::tick() {
             continue;
         s.next_attempt = now + attempt_interval;
         s.next = open_conn(i, reason, false);  // on error logged, the old one stays and it is tried again
-        if (s.next) run_check(s.next, now);
+        if (s.next == 0) continue;
+        pool_conn_t *c = s.next;
+        // a test needs a server that knows this client. if nothing works, it may not, and only data can change that
+        if (all_failed()) take_over(s, now);
+        run_check(c, now);
     }
 }
 

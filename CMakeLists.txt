@@ -16,6 +16,7 @@ set(SOURCE_FILES
         lib/rs.cpp
         crc32/Crc32.cpp
         packet.cpp
+        packet_key.cpp
         delay_manager.cpp
         fd_manager.cpp
         connection.cpp

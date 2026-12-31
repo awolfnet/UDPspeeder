@@ -111,8 +111,9 @@ No synchronization with the server is needed: it listens on all its ports all th
 
 ### 3.3 Failed Connections
 
-- While there is traffic, every connection in use is probed at random intervals of 3–7 seconds. If 5 probes in a row, 500 ms apart, get no answer, it has failed. A flow blocked in either direction is noticed in about 10 seconds. The probes also keep NAT entries open and the connection known to the server.
-- A failed connection gets no more data as long as another one works, and is replaced at once. If all fail, the client keeps sending on all of them in turn while it looks for working destinations, with at most one new attempt per slot every 5 seconds.
+- A connection is probed only if data was sent on it and nothing has confirmed it for 3–7 seconds. If 5 probes in a row, 500 ms apart, get no answer, it has failed. A flow blocked towards the client is noticed within 9.5 seconds, one towards the server within 12.5 seconds. The values can be set with options. Rules and options: `key-rotation.md`, sections 2.4 and 2.5. (The first implementation probed every connection every 3–7 seconds.)
+- A connection that only receives gets a keepalive from the client every 5 seconds, so that it stays known to the server.
+- A failed connection gets no more data as long as another one works, and is replaced at once. If all fail, the client keeps sending on all of them in turn while it looks for working destinations, with at most one new attempt per slot every 5 seconds. A new connection is then used at once, without a test, because the server does not answer probes of a client it does not know (`key-rotation.md`, section 2.6).
 - On a link with 20% random loss in each direction, about 0.6% of the checks fail by chance. The result is only an early replacement.
 - When the tunnel is idle (no data in either direction for 10 seconds), nothing is probed or replaced. What is due happens when traffic starts again.
 

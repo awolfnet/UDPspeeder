@@ -147,8 +147,8 @@ static void remote_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) 
     }
 
     session_header_t header;
-    if (get_session_header(data, data_len, header) != 0 || header.session_id != client_pool.session_id ||
-        (header.type != pkt_s2c_data && header.type != pkt_s2c_probe_reply)) {
+    if (get_session_header(data, data_len, header) != 0 || header.session_id != client_pool.session_id || header.key_number != conn->key_number ||
+        (header.type != pkt_s2c_data && header.type != pkt_s2c_data_unheard && header.type != pkt_s2c_probe_reply)) {
         mylog(log_debug, "invalid session header\n");
         return;
     }
@@ -160,6 +160,7 @@ static void remote_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) 
         if (data_len == probe_len) client_pool.on_probe_reply(conn, read_u64(payload));
         return;
     }
+    if (header.type == pkt_s2c_data) client_pool.on_confirmed(conn);
     conn->rx_pkt++;
     conn->rx_byte += data_len;
     client_pool.on_data();

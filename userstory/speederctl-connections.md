@@ -1,6 +1,6 @@
 # User Story: speederctl Support for Sessions and the Connection Pool
 
-Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. Extends `client-management-cli.md` and `server-status-query.md` for the features of `client-session.md` and `connection-pool.md`. Each part is delivered together with the feature it shows. Section 5 was added for `key-rotation.md`.
+Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. Extends `client-management-cli.md` and `server-status-query.md` for the features of `client-session.md` and `connection-pool.md`. Each part is delivered together with the feature it shows. Section 5 was added for `key-rotation.md`, see also `implementation-plan/key-rotation.md`.
 
 ## 1. User Story
 
@@ -177,12 +177,12 @@ The server remembers the key number of the killed connection in its slot, so the
 - [x] All information the existing commands give today is still there (since 2027-01-01, ports and listen addresses only in `client show` and JSON), and existing JSON fields are unchanged.
 - [x] `status` on a client shows each connection's ports, state, age, lifetime, time left and reason, and the avoided destinations, matching the log and captured packets.
 - [x] `speederctl -h`, `README.md` and `doc/README.zh-cn.md` describe the new forms and output.
-- [ ] Both ends show the same key number for a slot, and it changes when the connection is replaced.
-- [ ] While the way to the server is blocked, `CONFIRMED` grows and `PROBE` counts on the client, and `REPORTS` changes to `no recv` on the server.
-- [ ] `status` shows the probing values and the confirm window given with options.
-- [ ] The text of `client list` starts with the ID and shows the IP address without a port and the number of further addresses if there are any. Its JSON is unchanged.
-- [ ] The text of `status` on a server has no column `CLIENTS`. Its JSON is unchanged.
-- [ ] `conns list` shows every connection of every client with both addresses, matching captured packets.
-- [ ] After `conns kill`, the server sends nothing on that connection, the client replaces it within the calculated time, and the other connections go on. With 4 connections and `-f20:10`, no packet is lost.
-- [ ] `conns kill` with an address that matches several connections, or none, kills nothing and fails with a clear error.
-- [ ] A killed connection with a fixed source port works again after 60 seconds.
+- [x] Both ends show the same key number for a slot, and it changes when the connection is replaced.
+- [x] While the way to the server is blocked, `CONFIRMED` grows and `PROBE` counts on the client, and `REPORTS` changes to `no recv` on the server.
+- [x] `status` shows the probing values and the confirm window given with options.
+- [x] The text of `client list` starts with the ID and shows the IP address without a port and the number of further addresses if there are any. Its JSON is unchanged.
+- [x] The text of `status` on a server has no column `CLIENTS`. Its JSON is unchanged.
+- [x] `conns list` shows every connection of every client with both addresses, matching captured packets.
+- [x] After `conns kill`, the server sends nothing on that connection, the client replaces it within the calculated time, and the other connections go on. With 4 connections and `-f20:10`, no packet is lost.
+- [x] `conns kill` with an address that matches several connections, or none, kills nothing and fails with a clear error.
+- [x] A killed connection with a fixed source port works again after 60 seconds.

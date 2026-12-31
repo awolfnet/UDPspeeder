@@ -13,6 +13,7 @@ Standard library only.
 import argparse
 import collections
 import fcntl
+import functools
 import json
 import os
 import random
@@ -201,26 +202,129 @@ class Traffic(threading.Thread):
         return [n for n, t in list(self.sent.items()) if n not in self.got and begin <= t < end]
 
 
-# the packet format, to craft packets
+# the packet format, to craft and read packets. see userstory/key-rotation.md
+M64 = (1 << 64) - 1
+
+
+def siphash(key, data):
+    def rounds(n):
+        nonlocal a, b, c, d
+        for _ in range(n):
+            a = (a + b) & M64
+            b = ((b << 13 | b >> 51) & M64) ^ a
+            a = (a << 32 | a >> 32) & M64
+            c = (c + d) & M64
+            d = ((d << 16 | d >> 48) & M64) ^ c
+            a = (a + d) & M64
+            d = ((d << 21 | d >> 43) & M64) ^ a
+            c = (c + b) & M64
+            b = ((b << 17 | b >> 47) & M64) ^ c
+            c = (c << 32 | c >> 32) & M64
+    k0, k1 = struct.unpack("<QQ", key)
+    a, b, c, d = k0 ^ 0x736f6d6570736575, k1 ^ 0x646f72616e646f6d, k0 ^ 0x6c7967656e657261, k1 ^ 0x7465646279746573
+    data += bytes(7 - len(data) % 8) + bytes([len(data) & 255])
+    for (m,) in struct.iter_unpack("<Q", data):
+        d ^= m
+        rounds(2)
+        a ^= m
+    c ^= 0xff
+    rounds(4)
+    return a ^ b ^ c ^ d
+
+
+def expand(key, label, data, n):
+    return b"".join(struct.pack("<Q", siphash(key, bytes([label, i]) + data)) for i in range((n + 7) // 8))[:n]
+
+
+@functools.lru_cache(None)
+def fixed_keys(key):
+    root = expand(bytes(16), 0, key.encode(), 16)
+    return root, expand(root, 1, b"", 32), expand(root, 2, b"", 16)
+
+
+@functools.lru_cache(None)
+def conn_key(key, client_and_number):
+    return expand(fixed_keys(key)[0], 3, client_and_number, 32)
+
+
 def xor(data, key):
     return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
 
 
 def cook(data, key=KEY):
+    """data starts with a header; if it is shorter, the result is only like a packet"""
+    _, header_key, mask_key = fixed_keys(key)
+    data += struct.pack(">I", zlib.crc32(data) & 0xffffffff)
+    iv = os.urandom(random.randint(4, 32))
+    masks = expand(mask_key, 0, iv, 18), conn_key(key, data[2:12])
+    data = xor(data, iv)
+    tail = iv + bytes([len(iv) ^ iv[-1]])
+    return xor(data[:18], masks[0]) + xor(data[18:], masks[1]) + xor(tail[::-1], header_key)[::-1]
+
+
+def cook_old(data, key=KEY):
+    """the format before connection keys"""
     data += struct.pack(">I", zlib.crc32(data) & 0xffffffff)
     iv = os.urandom(random.randint(4, 32))
     return xor(xor(data, iv) + iv + bytes([len(iv)]), key.encode())
 
 
 def decook(data, key=KEY):
-    data = xor(data, key.encode())
-    n = data[-1]
-    iv, body = data[-1 - n:-1], data[:-1 - n]
-    return xor(body, iv)[:-4]
+    """returns header and payload, None if the packet is not valid"""
+    _, header_key, mask_key = fixed_keys(key)
+    tail = xor(data[:-34:-1], header_key)[::-1]
+    n = tail[-1] ^ tail[-2]
+    if not 4 <= n <= 32 or len(data) < 18 + 4 + n + 1:
+        return None
+    iv, body = tail[-1 - n:-1], xor(data[:-1 - n], tail[-1 - n:-1])
+    head = xor(body[:18], expand(mask_key, 0, iv, 18))
+    body = head + xor(body[18:], conn_key(key, head[2:12]))
+    if struct.pack(">I", zlib.crc32(body[:-4]) & 0xffffffff) != body[-4:]:
+        return None
+    return body[:-4]
 
 
-def header(type_, slot, session, number):
-    return struct.pack(">BBQQ", type_, slot, session, number)
+def header(type_, slot, session, number, key_number=0):
+    return struct.pack(">BBQQ", type_, slot, session, key_number << 48 | number)
+
+
+Header = collections.namedtuple("Header", "type slot session key_number number")
+
+
+def parse(data):
+    type_, slot, session, number = struct.unpack(">BBQQ", data[:18])
+    return Header(type_, slot, session, number >> 48, number & (1 << 48) - 1)
+
+
+class Capture(threading.Thread):
+    """records the UDP packets on the loopback interface as (time, source port, destination port, payload)"""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 << 20)
+        self.packets = []
+        self.start()
+
+    def run(self):
+        while True:
+            p, addr = self.sock.recvfrom(65536)
+            if addr[2] == 4 or p[9] != 17:  # PACKET_OUTGOING: every packet is seen twice on lo
+                continue
+            udp = p[(p[0] & 15) * 4:]
+            sport, dport = struct.unpack(">HH", udp[:4])
+            self.packets.append((time.time(), sport, dport, udp[8:]))
+
+    def tunnel(self, to_server, begin=0):
+        """valid tunnel packets as (time, port of the client, header)"""
+        out = []
+        for t, sport, dport, data in list(self.packets):
+            if t < begin or not 5000 <= (dport if to_server else sport) <= 5099:
+                continue
+            p = decook(data)
+            if p:
+                out.append((t, sport if to_server else dport, parse(p)))
+        return out
 
 
 @test
@@ -335,14 +439,18 @@ def blocked_ports():
     t = Tunnel(["--connections", "1", "--conn-lifetime", "5"], listen="5000-5019")
     ipt("-A", "INPUT", "-p", "udp", "--dport", "5000:5009", "-j", "DROP")
     traffic = Traffic()
-    time.sleep(8)  # the first connection is used without a test and may be blocked
+    while not traffic.got:  # the first connections are used without a test and may be blocked
+        check(time.time() < traffic.sent[0] + 60, "no working port found")
+        time.sleep(0.1)
     begin = time.time()
-    time.sleep(35)
+    while True:
+        time.sleep(1)
+        failed = len(re.findall("test of port", t.log("client")))
+        p = t.pool()
+        if time.time() > begin + 75 or (time.time() > begin + 25 and failed >= 1 and p["replaced"]["time"] >= 3):
+            break
     traffic.finish()
-    lost = traffic.lost(begin)
-    log = t.log("client")
-    failed = len(re.findall("test of port", log))
-    p = t.pool()
+    lost = traffic.lost(begin + 0.1)
     check(failed >= 1, "no test failed, nothing was tested")
     check(not lost, "%d lost" % len(lost))
     check(p["replaced"]["time"] >= 3, "%s" % p["replaced"])
@@ -408,9 +516,18 @@ def kill():
     check(len(c["connections"]) == 4, "%s" % c)
     for name in [c["id"]] + [x["addr"] for x in c["connections"]]:
         check(t.js("server", "client", "show", name)["id"] == c["id"], "show " + name)
+    check("CLIENTS" not in t.ctl("server", "status").stdout.decode(), "status shows clients per listen address")
+    row = t.ctl("server", "client", "list").stdout.decode().splitlines()[1]
+    check(row.split()[:3] == [c["id"], "127.0.0.1", "4/4"], "list: " + row)
     for name in ("0" * 16, "127.0.0.1:1", "x"):
         r = t.ctl("server", "client", "show", name, ok=False)
         check(r.returncode == 1 and b"no such client" in r.stderr, "%s" % r)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.9", 0))  # a connection from another address
+    s.sendto(cook(header(2, 9, int(c["id"], 16), 1 << 20)), ("127.0.0.1", 5000))
+    time.sleep(0.02)
+    row = t.ctl("server", "client", "list").stdout.decode().splitlines()[1]
+    check(re.match(r"[0-9a-f]{16}  127\.0\.0\.[19] \(\+1\)  5/5  ", row), "two addresses: " + row)
     for i in range(10):
         c = t.clients()[0]
         t.ctl("server", "client", "kill", c["id"] if i % 2 else random.choice(c["connections"])["addr"])
@@ -472,7 +589,9 @@ def replay():
     check(len(t.target.peers) == 1, "target saw a new port")
     # a late packet from the old address: a new number, but lower than the highest
     session = int(c[0]["id"], 16)
-    top = max(struct.unpack(">BBQQ", decook(d)[:18])[3] for d in recorded)
+    heads = [parse(decook(d)) for d in recorded]
+    check(set(h.key_number for h in heads) == {0}, "key numbers")
+    top = max(h.number for h in heads)
     out[2].sendto(cook(header(2, 0, session, top + 10)), ("127.0.0.1", 5000))
     out[1].sendto(cook(header(2, 0, session, top + 5)), ("127.0.0.1", 5000))
     time.sleep(0.2)
@@ -497,9 +616,9 @@ def malformed():
         if kind == 0:
             data = os.urandom(rnd.randint(0, 200))
         elif kind == 1:  # old version: the FEC header comes first
-            data = cook(struct.pack(">IBBBB", rnd.getrandbits(32), i % 2, 20, 10, i % 30) + os.urandom(50))
+            data = cook_old(struct.pack(">IBBBB", rnd.getrandbits(32), i % 2, 20, 10, i % 30) + os.urandom(50))
         elif kind == 2:  # too short, or a bad slot, type or number
-            data = cook(os.urandom(rnd.randint(0, 17)))
+            data = cook(bytes([1, 0]) + os.urandom(rnd.randint(0, 15)))
         elif kind == 3:
             data = cook(header(1, rnd.randint(16, 255), 7, i) + os.urandom(30))
         elif kind == 4:
@@ -510,6 +629,7 @@ def malformed():
         if i % 200 == 0:
             time.sleep(0.01)
     time.sleep(0.3)
+    check(not select.select([s], [], [], 0)[0], "the server has answered")
     d = t.js("server", "status")["total"]["drop"]
     check(not t.clients(), "clients %s" % t.clients())
     check(d["invalid"] == 5000 and d["unknown_session"] == 1000, "%s" % d)
@@ -527,7 +647,7 @@ def malformed():
     cl, session = t.current()[0], int(t.pool()["id"], 16)
     s2 = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)
     for i in range(6000):
-        data = cook(header(rnd.choice([0x81, 0x81, 0x83, 1, 9]), i % 20, session if i % 3 else 5, i) + os.urandom(rnd.choice([0, 8, 30])))
+        data = cook(header(rnd.choice([0x81, 0x82, 0x83, 1, 9]), i % 20, session if i % 3 else 5, i) + os.urandom(rnd.choice([0, 8, 30])))
         s2.sendto(struct.pack(">HHHH", int(cl["destination"].split(":")[1]), cl["source_port"], 8 + len(data), 0) + data, ("127.0.0.1", 0))
     time.sleep(0.5)
     lost = traffic.finish()
@@ -646,11 +766,12 @@ def wrong_key():
     t.stop("client")
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     good = cook(header(1, 0, 7, 0) + struct.pack(">IBBBB", 1, 0, 1, 0, 0) + os.urandom(100))
-    for i in range(len(good) - 1):  # without the length of the IV
+    check(decook(good), "test packet")
+    for i in range(len(good)):
         s.sendto(good[:i] + bytes([good[i] ^ 0x10]) + good[i + 1:], ("127.0.0.1", 5000))
     time.sleep(0.2)
     d = t.js("server", "status")["total"]["drop"]
-    check(d["invalid"] == len(good) - 1 and not t.clients(), "%s" % d)
+    check(d["invalid"] == len(good) and not t.clients(), "%s" % d)
     t.common[1] = "another key"
     t.start("client")
     traffic = Traffic(pps=100)
@@ -673,13 +794,17 @@ def stale():
     time.sleep(18)
     c = t.clients()[0]["connections"]
     check(len(c) == 2 and all(x["state"] == "stale" for x in c), "%s" % c)
-    check(all(x["state"] == "failed" for x in t.current()), "%s" % t.current())
+    states = []
+    for _ in range(12):  # new ones are used at once, and fail again
+        states += [x["state"] for x in t.current()]
+        time.sleep(0.5)
+    check("failed" in states, "%s" % states)
     check(b"stale" in t.ctl("server", "client", "show", t.pool()["id"]).stdout, "text output")
     ipt("-F", "INPUT")
     begin = time.time()
-    time.sleep(12)
+    time.sleep(16)
     traffic.finish()
-    lost = traffic.lost(begin + 1)
+    lost = traffic.lost(begin + 6)  # a socket that was blocked works again, but a new one may be opened just now
     check(not lost, "%d lost after the block" % len(lost))
     check(all(x["state"] == "in use" for x in t.current() + t.clients()[0]["connections"]), "%s" % t.pool())
     t.close()
@@ -727,7 +852,11 @@ def options():
                  c + d + ["--connections", "17"], c + d + ["--connections", "2x"], c + d + ["--conn-lifetime", "4"], c + d + ["--conn-lifetime", "60-30"],
                  c + d + ["--conn-lifetime", "30-"], c + d + ["--conn-lifetime", "-30"], c + d + d, c + ["--server-address", "0.0.0.0"] + d[2:],
                  ["--connections", "2", "--out-addr", "127.0.0.1:9999"] + c + d, c + d + ["--conn-lifetime", "30", "--out-addr", "127.0.0.1:9999"],
-                 c + ["-r", "127.0.0.1:5000", "--out-addr", "[::1]:0"], c + d + ["--disable-obscure"], s + ["--disable-checksum"]):
+                 c + ["-r", "127.0.0.1:5000", "--out-addr", "[::1]:0"], c + d + ["--disable-obscure"], s + ["--disable-checksum"],
+                 s + ["--probe-wait", "3-7"], s + ["--probe-interval", "500"], s + ["--probe-count", "5"], c + d + ["--confirm-window", "3"],
+                 c + d + ["--probe-wait", "0"], c + d + ["--probe-wait", "7-3"], c + d + ["--probe-wait", "2-61"], c + d + ["--probe-interval", "99"],
+                 c + d + ["--probe-interval", "5001"], c + d + ["--probe-count", "0"], c + d + ["--probe-count", "21"], s + ["--confirm-window", "0"],
+                 s + ["--confirm-window", "61"], s + ["--confirm-window", "3x"]):
         try:
             r = subprocess.run([BIN] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1)
         except subprocess.TimeoutExpired:
@@ -742,6 +871,270 @@ def options():
     t = Tunnel(["--connections", "2"])
     check(re.search("cannot repair the loss", t.log("client")) is not None, "no warning")
     t.close()
+
+
+def restart(client, dest=True):
+    """the server is started again, the connections are older than that"""
+    t = Tunnel(client, dest=dest)
+    traffic = Traffic(pps=200)
+    time.sleep(3)
+    t.stop("server")
+    time.sleep(1)
+    t.start("server")
+    begin = time.time()
+    time.sleep(3)
+    traffic.finish()
+    check(not traffic.lost(begin), "%d lost" % len(traffic.lost(begin)))
+    check(t.pool()["replaced"] == {"time": 0, "failed": 0}, "%s" % t.pool()["replaced"])
+    t.close()
+
+
+@test
+def restart_1():
+    """server restart, one connection: traffic goes on at once"""
+    restart([])
+
+
+@test
+def restart_4():
+    """the same with 4 connections"""
+    restart(["--connections", "4"])
+
+
+@test
+def restart_fixed():
+    """the same with a fixed source port"""
+    restart(["--out-addr", "127.0.0.1:40000"], ["-r", "127.0.0.1:5000"])
+
+
+@test
+def keys():
+    """every connection has its own key number, in both directions, and packets have no fixed relation"""
+    capture = Capture()
+    t = Tunnel(["--connections", "2", "--conn-lifetime", "5"])
+    traffic = Traffic(pps=100, size=300)
+    time.sleep(14)
+    check(not traffic.finish(), "loss")
+    numbers = {}
+    for to_server in (True, False):
+        for _, port, h in capture.tunnel(to_server):
+            numbers.setdefault(port, set()).add(h.key_number)
+    check(len(numbers) >= 5 and all(len(n) == 1 for n in numbers.values()), "%s" % numbers)
+    shown = {c["key_number"] for c in t.current()}
+    check(shown == {c["key_number"] for c in t.clients()[0]["connections"]} and len(shown) == 2 and max(shown) > 1, "speederctl shows %s" % shown)
+    check(sorted(min(n) for n in numbers.values()) == list(range(len(numbers))), "%s" % numbers)
+    sizes = collections.defaultdict(set)
+    for _, sport, dport, data in capture.packets:
+        if 5000 <= dport <= 5099:
+            sizes[len(data)].add(data[-1])
+    n, last = max((len(v), k) for k, v in sizes.items())
+    check(n > 20, "the last byte has only %d values" % n)
+    t.close()
+    return "%d connections" % len(numbers)
+
+
+def quiet(client, pps, seconds=30):
+    capture = Capture()
+    t = Tunnel(client)
+    traffic = Traffic(pps=pps, size=100)
+    time.sleep(seconds)
+    check(not traffic.finish(), "loss")
+    types = collections.Counter(h.type for _, _, h in capture.tunnel(False))
+    replaced = t.pool()["replaced"]
+    check(types[0x81] > 0 and replaced["failed"] == 0, "%s %s" % (types, replaced))
+    t.close()
+    return types[0x83], replaced["time"]
+
+
+@test
+def quiet_busy():
+    """the server answers no probes while data flows in both directions"""
+    n, _ = quiet(["--connections", "4"], 50)
+    check(n == 0, "%d probe replies" % n)
+
+
+@test
+def quiet_sparse():
+    """nor with a packet every 4 seconds that is answered"""
+    n, _ = quiet(["--connections", "4"], 0.25)
+    check(n == 0, "%d probe replies" % n)
+
+
+@test
+def quiet_lifetime():
+    """one reply for each new connection"""
+    n, replaced = quiet(["--connections", "4", "--conn-lifetime", "8-12"], 50)
+    check(replaced > 4 and replaced <= n <= replaced + 1, "%d probe replies, %d replacements" % (n, replaced))
+    return "%d replies, %d replacements" % (n, replaced)
+
+
+@test
+def first_blocked():
+    """all ports chosen at the start are blocked: the client finds others, although the server does not know it"""
+    t = Tunnel(["--connections", "2"])
+    for c in t.current():
+        ipt("-A", "INPUT", "-p", "udp", "--dport", c["destination"].split(":")[1], "-j", "DROP")
+    traffic = Traffic(pps=100)
+    time.sleep(20)
+    traffic.finish()
+    check(traffic.got, "never recovered")
+    first = min(traffic.got)
+    check(traffic.sent[first] - traffic.sent[0] < 15, "after %.1f s" % (traffic.sent[first] - traffic.sent[0]))
+    t.close()
+    return "after %.1f s" % (traffic.sent[first] - traffic.sent[0])
+
+
+@test
+def only_down():
+    """data flows only to the client: all connections stay in use, without probe replies"""
+    capture = Capture()
+    t = Tunnel(["--connections", "4"])
+    traffic = Traffic(pps=100)
+    time.sleep(1)
+    check(not traffic.finish(), "loss")
+    begin = time.time()
+    while time.time() < begin + 30:
+        t.target.sock.sendto(b"x" * 1000, t.target.peers[0])
+        time.sleep(0.01)
+    c = t.clients()[0]["connections"]
+    check(all(x["state"] == "in use" for x in c), "%s" % c)
+    late = [(port, h.type) for _, port, h in capture.tunnel(False, begin + 20)]
+    share = collections.Counter(port for port, _ in late)
+    check(len(share) == 4 and min(share.values()) > 0.9 * max(share.values()), "%s" % share)
+    check(not any(type_ == 0x83 for _, type_ in late), "probe replies")
+    t.close()
+    return "%d packets from the client in 30 s" % len(capture.tunnel(True, begin))
+
+
+@test
+def conns_kill():
+    """conns list, and conns kill for one of 4 connections"""
+    capture = Capture()
+    t = Tunnel(["--connections", "4"])
+    traffic = Traffic(pps=2500)  # full groups
+    time.sleep(2)
+    j = t.js("server", "conns", "list")
+    mine = {(c["key_number"], "127.0.0.1:%d" % c["source_port"], c["destination"]) for c in t.current()}
+    check({(c["key_number"], c["addr"], c["listen"]) for c in j["connections"]} == mine and j["count"] == 4 and j["clients"] == 1, "%s" % j)
+    text = t.ctl("server", "conns", "list").stdout.decode().splitlines()
+    check(len(text) == 6 and text[0].split()[:3] == ["CLIENT", "SERVER", "ID"] and text[5] == "4 connections, 1 client", "%s" % text)
+    victim = t.current()[1]
+    addr, begin = "127.0.0.1:%d" % victim["source_port"], time.time()
+    out = t.ctl("server", "conns", "kill", addr).stdout.decode()
+    check(out == "killed %s -> %s\n" % (addr, victim["destination"]), out)
+    check(t.ctl("server", "conns", "kill", addr, ok=False).returncode == 1, "killed twice")
+    check(addr not in t.ctl("server", "conns", "list").stdout.decode(), "still listed")
+    while t.current()[1]["source_port"] == victim["source_port"]:
+        check(time.time() < begin + 10.5, "not replaced")
+        time.sleep(0.05)
+    seconds = time.time() - begin
+    time.sleep(1)
+    lost = traffic.finish()
+    check(not lost, "%d of %d lost" % (len(lost), len(traffic.sent)))
+    check(not [1 for t0, port, _ in capture.tunnel(False, begin + 0.3) if port == victim["source_port"]], "the server still sent on it")
+    check(t.js("server", "status")["total"]["drop"]["killed"] > 100 and t.js("server", "conns", "list")["count"] == 4, "count")
+    for args in (["kill"], ["kill", "x"], ["kill", addr], ["list", "x"], ["x"], []):
+        check(t.ctl("server", "conns", *args, ok=False).returncode == 1, "%s" % args)
+    check(t.ctl("client", "conns", "list", ok=False).returncode == 1, "conns on a client")
+    # one source address for two connections
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    session, addr = int(t.pool()["id"], 16), "127.0.0.1:%d" % s.getsockname()[1]
+    for i in (0, 1):
+        s.sendto(cook(header(2, 8 + i, session, (1 << 30) + i, 500 + i)), ("127.0.0.1", 5000 + i))
+    time.sleep(0.2)
+    r = t.ctl("server", "conns", "kill", addr, ok=False)
+    check(r.returncode == 1 and b"2 connections match" in r.stderr, "%s" % r)
+    t.ctl("server", "conns", "kill", addr, "127.0.0.1:5001")
+    left = [c["listen"] for c in t.js("server", "conns", "list")["connections"] if c["addr"] == addr]
+    check(left == ["127.0.0.1:5000"], "%s" % left)
+    # a late packet of the connection that had the slot before must not end the kill
+    killed = t.js("server", "status")["total"]["drop"]["killed"]
+    for number, key in (((1 << 30) - 1, 499), ((1 << 30) + 2, 501), ((1 << 30) + 3, 501)):
+        s.sendto(cook(header(2, 9, session, number, key)), ("127.0.0.1", 5001))
+        time.sleep(0.1)
+    left = [c["listen"] for c in t.js("server", "conns", "list")["connections"] if c["addr"] == addr]
+    check(left == ["127.0.0.1:5000"], "back after a late packet: %s" % left)
+    check(t.js("server", "status")["total"]["drop"]["killed"] >= killed + 2, "late packets not counted")
+    t.close()
+    return "replaced after %.1f s" % seconds
+
+
+@test
+def conns_kill_fixed():
+    """a killed connection that the client cannot replace works again after 60 s"""
+    t = Tunnel(["--out-addr", "127.0.0.1:40000"], dest=["-r", "127.0.0.1:5000"])
+    traffic = Traffic(pps=50)
+    time.sleep(1)
+    t.ctl("server", "conns", "kill", "127.0.0.1:40000")
+    begin = time.time()
+    time.sleep(1)
+    # a client without any connection
+    client = t.clients()[0]
+    check(client["connections"] == [] and t.js("server", "conns", "list")["count"] == 0, "%s" % client)
+    for args in (["client", "list"], ["client", "show", client["id"]], ["conns", "list"], ["status"]):
+        t.ctl("server", *args)
+    time.sleep(63)
+    traffic.finish()
+    first = min(n for n in traffic.got if traffic.sent[n] > begin + 0.2)
+    seconds = traffic.sent[first] - begin
+    check(59 < seconds < 61.5 and not traffic.lost(begin + 62), "after %.1f s" % seconds)
+    t.close()
+
+
+def one_way(client, server, limit):
+    """the way to the server is blocked while the server goes on sending"""
+    t = Tunnel(client, server)
+    traffic = Traffic(pps=100)
+    time.sleep(2)
+    c = t.current()[0]
+    stop = []
+
+    def push():  # data of the target that is no answer
+        while not stop:
+            t.target.sock.sendto(b"x" * 100, t.target.peers[0])
+            time.sleep(0.02)
+    traffic.receive = lambda timeout, f=traffic.receive: None
+    threading.Thread(target=push, daemon=True).start()
+    ipt("-A", "INPUT", "-p", "udp", "--dport", c["destination"].split(":")[1], "-j", "DROP")
+    begin = time.time()
+    seen = []
+    while True:
+        server, client = t.clients()[0]["connections"][0], t.current()[0]
+        if client["source_port"] != c["source_port"]:
+            break
+        seen.append((client, server))
+        check(time.time() < begin + limit + 0.5, "not detected")
+        check(client["recv_idle_ms"] < 1000 or time.time() < begin + 1, "the server has stopped sending")
+        time.sleep(0.05)
+    seconds = time.time() - begin
+    client, server = seen[-1]
+    check(client["key_number"] == server["key_number"] and server["reports"] == "no recv", "%s" % (seen[-1],))
+    check(client["confirmed_ms"] > 1500 and client["recv_idle_ms"] < 1000 and max(c["probes_sent"] for c, _ in seen) >= 3, "%s" % (seen[-1],))
+    check(seen[0][1]["reports"] == "ok" and seen[0][0]["probes_sent"] == 0, "%s" % (seen[0],))
+    stop.append(1)
+    traffic.stop_flag = True
+    t.close()
+    return seconds
+
+
+@test
+def one_way_default():
+    """a blocked way to the server is detected within 12.5 s, although the server goes on sending"""
+    seconds = one_way([], [], 12.5)
+    check(seconds > 7.5, "too early, the options have no effect: %.1f s" % seconds)
+    return "%.1f s" % seconds
+
+
+@test
+def one_way_options():
+    """the same with shorter times set by options"""
+    t = Tunnel(["--probe-wait", "2-4", "--probe-interval", "300", "--probe-count", "7"], ["--confirm-window", "2"])
+    check(t.pool()["probing"] == {"wait_min_ms": 2000, "wait_max_ms": 4000, "interval_ms": 300, "count": 7}, "%s" % t.pool())
+    check(t.js("server", "status")["confirm_window_ms"] == 2000, "confirm window")
+    check(b"wait 2-4s, interval 300ms, count 7" in t.ctl("client", "status").stdout, "text output")
+    t.close()
+    return "%.1f s" % one_way(["--probe-wait", "1-2", "--probe-interval", "200", "--probe-count", "6"], ["--confirm-window", "1"], 1 + 2 + 1.2)
 
 
 def run_one(name):

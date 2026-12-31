@@ -30,16 +30,24 @@ struct pool_conn_t : not_copy_able_t {
     ev_io watcher;
     int dest = 0;  // index into server_addr_list
     int source_port = 0;
+    u16_t key_number = 0;  // see get_conn_key()
 
     u64_t opened = 0;
     u64_t lifetime = 0;                       // ms, 0 means no limit
     conn_end_reason_t replaced = reason_none;  // why the predecessor ended
     u64_t drain_end = 0;
     u64_t last_recv_time = 0;
+    u64_t last_send_time = 0;  // of data and keepalives, not of probes
 
-    // probing: up to probe_num probes with the same token, any reply to one of them counts
+    // the connection is confirmed when the server says that it hears from the slot, or answers a probe.
+    // it is only probed if data was sent and no confirmation came for check_wait
+    u64_t unconfirmed_since = 0;  // when the first data after the last confirmation was sent, 0 if none was
+    u64_t check_wait = 0;         // ms
+    u64_t last_confirmed = 0;     // 0 if never
+
+    // probing: up to probe_count probes with the same token, any reply to one of them counts
     int probe_cnt = 0;  // sent in the running check, 0 if none is running
-    u64_t probe_time = 0;  // when to send the next probe, or to start the next check
+    u64_t probe_time = 0;  // when to send the next probe
     u64_t probe_token = 0;
 
     // FEC packets, as in stat_t
@@ -72,8 +80,8 @@ struct client_pool_t : not_copy_able_t {
     unsigned char next_slot(const unsigned char *list, int n) {
         return list[send_turn++ % n];
     }
-    // counts the packet and returns the socket of the slot's current connection, -1 if there is none
-    int get_send_fd(int slot, int len);
+    // counts the packet and returns the socket and key number of the slot's current connection, -1 if there is none
+    int get_send_fd(int slot, int len, u16_t &key_number);
 
     conn_info_t &get_conn_info() {
         return *conn_info;
@@ -81,6 +89,7 @@ struct client_pool_t : not_copy_able_t {
     void on_data() {  // data was sent or received
         last_data_time = get_current_time();
     }
+    void on_confirmed(pool_conn_t *c);
     void on_probe_reply(pool_conn_t *c, u64_t token);
     void tick();
     void report();
@@ -91,6 +100,8 @@ struct client_pool_t : not_copy_able_t {
     void (*recv_cb)(struct ev_loop *loop, struct ev_io *watcher, int revents) = 0;
     ev_timer timer;
     u64_t packet_number = 0;
+    u16_t next_key_number = 0;  // starts again after 65535, which does no harm
+    u64_t idle_time = 0;
     u32_t send_turn = 0;
     u64_t last_data_time = 0;
     int active = 0;
@@ -99,9 +110,11 @@ struct client_pool_t : not_copy_able_t {
     pool_conn_t *open_conn(int slot, conn_end_reason_t replaced, bool exit_on_error);
     void close_conn(pool_conn_t *c);
     int choose_dest(int slot);
+    bool all_failed();
     void start_check(pool_conn_t *c, u64_t now);
     int run_check(pool_conn_t *c, u64_t now);  // returns -1 if the check failed
     void send_control(pool_conn_t *c, pkt_type_t type, char *data, int len);
+    void send_keepalive(pool_conn_t *c);
     void take_over(pool_slot_t &s, u64_t now);
 };
 

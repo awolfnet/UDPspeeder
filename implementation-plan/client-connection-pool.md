@@ -2,6 +2,8 @@
 
 Implements `userstory/client-session.md`, `userstory/connection-pool.md` and `userstory/speederctl-connections.md`.
 
+The packet keys and the probing rules were changed later, see `key-rotation.md`. The results below are those of the version of 2026-12-30.
+
 ## 1. Where Things Are
 
 | Part | Code |

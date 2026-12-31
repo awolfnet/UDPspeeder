@@ -8,6 +8,7 @@
 #include "common.h"
 #include "log.h"
 #include "packet.h"
+#include "packet_key.h"
 #include "misc.h"
 #include "client_pool.h"
 #include "crc32/Crc32.h"
@@ -30,23 +31,6 @@ char key_string[1000] = "";
 
 // int local_listen_fd=-1;
 
-void encrypt_0(char *input, int &len, char *key) {
-    int i, j;
-    if (key[0] == 0) return;
-    for (i = 0, j = 0; i < len; i++, j++) {
-        if (key[j] == 0) j = 0;
-        input[i] ^= key[j];
-    }
-}
-
-void decrypt_0(char *input, int &len, char *key) {
-    int i, j;
-    if (key[0] == 0) return;
-    for (i = 0, j = 0; i < len; i++, j++) {
-        if (key[j] == 0) j = 0;
-        input[i] ^= key[j];
-    }
-}
 int do_obscure_old(const char *input, int in_len, char *output, int &out_len) {
     // memcpy(output,input,in_len);
     //	out_len=in_len;
@@ -75,36 +59,6 @@ int do_obscure_old(const char *input, int in_len, char *output, int &out_len) {
     return 0;
 }
 
-int do_obscure(char *data, int &len) {
-    assert(len >= 0);
-    assert(len < buf_len);
-
-    int iv_len = random_between(iv_min, iv_max);
-    get_fake_random_chars(data + len, iv_len);
-    data[iv_len + len] = (uint8_t)iv_len;
-    for (int i = 0, j = 0; i < len; i++, j++) {
-        if (j == iv_len) j = 0;
-        data[i] ^= data[len + j];
-    }
-
-    len = len + iv_len + 1;
-    return 0;
-}
-
-int de_obscure(char *data, int &len) {
-    if (len < 1) return -1;
-    int iv_len = int((uint8_t)data[len - 1]);
-
-    if (len < 1 + iv_len) return -1;
-
-    len = len - 1 - iv_len;
-    for (int i = 0, j = 0; i < len; i++, j++) {
-        if (j == iv_len) j = 0;
-        data[i] ^= data[len + j];
-    }
-
-    return 0;
-}
 int de_obscure_old(const char *input, int in_len, char *output, int &out_len) {
     // memcpy(output,input,in_len);
     // out_len=in_len;
@@ -168,7 +122,7 @@ int put_session_header(char *data, int &len, const session_header_t &h) {
     data[0] = (char)h.type;
     data[1] = (char)h.slot;
     write_u64(data + 2, h.session_id);
-    write_u64(data + 10, h.number);
+    write_u64(data + 10, ((u64_t)h.key_number << 48) | h.number);
     len += session_header_len;
     return 0;
 }
@@ -177,8 +131,21 @@ int get_session_header(const char *data, int len, session_header_t &h) {
     h.type = (unsigned char)data[0];
     h.slot = (unsigned char)data[1];
     h.session_id = read_u64((char *)data + 2);
-    h.number = read_u64((char *)data + 10);
-    if (h.slot >= max_slot_num || h.number >= max_packet_number) return -1;
+    u64_t n = read_u64((char *)data + 10);
+    h.key_number = (u16_t)(n >> 48);
+    h.number = n & (max_packet_number - 1);
+    switch (h.type) {
+        case pkt_c2s_data:
+        case pkt_c2s_keepalive:
+        case pkt_c2s_probe:
+        case pkt_s2c_data:
+        case pkt_s2c_data_unheard:
+        case pkt_s2c_probe_reply:
+            break;
+        default:
+            return -1;
+    }
+    if (h.slot >= max_slot_num) return -1;
     return 0;
 }
 
@@ -191,23 +158,24 @@ int my_send(const dest_t &dest, char *data, int len) {
         h.type = dest.pkt_type;
         h.slot = dest.slot;
         h.session_id = dest.session_id;
-        // the number is assigned here and not when the packet is queued, so numbers follow the real sending order
+        h.key_number = dest.key_number;
+        // number and connection are chosen here and not when the packet is queued, so numbers follow the real sending
+        // order, and the packet has the key of the connection it leaves on
         if (program_mode == client_mode) {
+            if (dest.type == type_slot) slot_fd = client_pool.get_send_fd(dest.slot, fec_len, h.key_number);
             h.number = client_pool.next_packet_number();
         } else {
             conn_info_t *conn_info = conn_manager.find(dest.session_id);
             if (conn_info == 0) return -1;  // the client was removed while the packet was queued
+            if (dest.type == type_slot) {
+                slot_fd = conn_info->get_send_fd(dest.slot, fec_len, slot_addr, h.key_number);
+                if (h.type == pkt_s2c_data && !conn_info->slots[dest.slot].heard_recently()) h.type = pkt_s2c_data_unheard;
+            }
             h.number = conn_info->next_packet_number++;
         }
+        if (dest.type == type_slot && slot_fd < 0) return -1;
         put_session_header(data, len, h);
         do_cook(data, len);
-    }
-    if (dest.type == type_slot) {
-        if (program_mode == client_mode)
-            slot_fd = client_pool.get_send_fd(dest.slot, fec_len);
-        else
-            slot_fd = conn_manager.find(dest.session_id)->get_send_fd(dest.slot, fec_len, slot_addr);
-        if (slot_fd < 0) return -1;
     }
     switch (dest.type) {
         case type_slot: {
@@ -320,24 +288,76 @@ int put_crc32(char *s, int &len) {
     return 0;
 }
 
+// xor with the iv, repeated, and with a key of xor_key_len bytes
+static void xor_iv_and_key(char *data, int from, int to, const char *iv, int iv_len, const unsigned char *key) {
+    for (int i = from, j = from % iv_len, k = 0; i < to; i++, k++) {
+        data[i] ^= iv[j] ^ key[k & (xor_key_len - 1)];
+        if (++j == iv_len) j = 0;
+    }
+}
+
+// hides the header: xor with the iv, repeated, and with a mask that is different for every packet
+static void xor_header(char *data, const char *iv, int iv_len) {
+    static_assert(session_header_len <= xor_key_len, "");
+    unsigned char mask[xor_key_len] = {0};
+    if (!disable_xor) get_header_mask(iv, iv_len, mask, session_header_len);
+    xor_iv_and_key(data, 0, session_header_len, iv, iv_len, mask);
+}
+
+static const unsigned char no_key[xor_key_len] = {0};
+
+static const unsigned char *conn_key_of(const session_header_t &h) {
+    return disable_xor ? no_key : get_conn_key(h.session_id, h.key_number);
+}
+
+// [header][data][crc32] --> the same, obscured, and [iv][iv length]. see userstory/key-rotation.md
 int do_cook(char *data, int &len) {
+    session_header_t h;
+    int ret = get_session_header(data, len, h);
+    assert(ret == 0);
     put_crc32(data, len);
-    do_obscure(data, len);
-    if (!disable_xor) encrypt_0(data, len, key_string);
+    assert(len + iv_max + 1 <= buf_len);
+
+    char *iv = data + len;
+    int iv_len = random_between(iv_min, iv_max);
+    get_fake_random_chars(iv, iv_len);
+    xor_header(data, iv, iv_len);
+    xor_iv_and_key(data, session_header_len, len, iv, iv_len, conn_key_of(h));
+
+    iv[iv_len] = (char)iv_len;
+    len += iv_len + 1;
+    if (!disable_xor) {
+        data[len - 1] ^= data[len - 2];
+        const unsigned char *key = get_header_key();  // from the end, where the receiver starts
+        for (int i = 0; i <= iv_len; i++) data[len - 1 - i] ^= key[i & (xor_key_len - 1)];
+    }
     return 0;
 }
 
-int de_cook(char *s, int &len) {
-    if (!disable_xor) decrypt_0(s, len, key_string);
-    int ret = de_obscure(s, len);
-    if (ret != 0) {
-        mylog(log_debug, "de_obscure fail\n");
-        return ret;
+int de_cook(char *data, int &len) {
+    if (len < session_header_len + (int)sizeof(u32_t) + iv_min + 1) return -1;
+    const unsigned char *key = disable_xor ? no_key : get_header_key();
+    int iv_len = (unsigned char)(data[len - 1] ^ key[0]);
+    if (!disable_xor) iv_len ^= (unsigned char)(data[len - 2] ^ key[1]);
+    int body_len = len - 1 - iv_len;
+    if (iv_len < iv_min || iv_len > iv_max || body_len < session_header_len + (int)sizeof(u32_t)) {
+        mylog(log_debug, "invalid iv length\n");
+        return -1;
     }
-    ret = rm_crc32(s, len);
-    if (ret != 0) {
+    char *iv = data + body_len;
+    for (int i = 1; i <= iv_len; i++) data[len - 1 - i] ^= key[i & (xor_key_len - 1)];
+
+    xor_header(data, iv, iv_len);
+    session_header_t h;
+    if (get_session_header(data, body_len, h) != 0) {
+        mylog(log_debug, "invalid header\n");
+        return -1;
+    }
+    xor_iv_and_key(data, session_header_len, body_len, iv, iv_len, conn_key_of(h));
+    len = body_len;
+    if (rm_crc32(data, len) != 0) {
         mylog(log_debug, "rm_crc32 fail\n");
-        return ret;
+        return -1;
     }
     return 0;
 }

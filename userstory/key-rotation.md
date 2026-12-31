@@ -1,6 +1,6 @@
 # User Story: A Key per Connection, with a Quiet Server
 
-Status: scheme D with its three changes was chosen by the user on 2026-12-31. The whole design was confirmed on the same day. Implementation in progress. Builds on `client-session.md` and `connection-pool.md`.
+Status: scheme D with its three changes was chosen by the user on 2026-12-31. The whole design was confirmed on the same day. Implemented, see `implementation-plan/key-rotation.md` for what was tested. "Today" and "the present version" below mean the version before it, `awolfnet-master` at 1987ef5. Builds on `client-session.md` and `connection-pool.md`.
 
 ## 1. User Story
 
@@ -79,6 +79,8 @@ type (1) | slot (1) | client ID (8) | key number (2) | packet number (6)
 | IV length | Header key and the last byte of the IV, before that byte is masked |
 
 The three changes to the first version of scheme D are in here: (1) the key number uses spare bytes, so packets do not grow; (2) the IV length is masked by the IV; (3) the header mask is different for every packet. Section 5.1 shows what (2) and (3) are for.
+
+How the repeated keys are lined up: the IV over header, data and CRC32 starts at the first byte of the packet, the connection key at the first byte of the data, and the header key at the last byte of the packet, going backwards. The receiver can therefore undo the IV length before it knows how long the IV is.
 
 A longer IV would not replace (3): XOR with an IV that is sent along leaves the same pattern at any length.
 
@@ -244,7 +246,11 @@ Prototype on the development machine (64-bit x86), 1300 bytes of payload:
 - 316 of 2 million random packets passed the header check, and none passed the CRC32.
 - **Not measured: routers.** SipHash calculates with 64-bit numbers, so 32-bit CPUs (MIPS, older ARM) need several times more steps for it. It has to be measured on the user's router before deployment.
 
+The finished code: 2.1 µs to encode and 2.0 µs to decode the same packets. CPU time of the whole program is in `implementation-plan/key-rotation.md`.
+
 ## 7. Implementation Guide
+
+Written before the implementation; the findings describe the version before it.
 
 | Finding | Where | Consequence |
 |---|---|---|
@@ -308,16 +314,19 @@ Possible if the tunnel is throttled or blocked in practice, see section 5.2. Eac
 
 ## 11. Acceptance Criteria
 
-- [ ] Every scenario in section 3 has a test in `tools/pool_test.py`, except a change of the network if it cannot be simulated.
-- [ ] Every connection uses its own key; keys with zero bytes work, and so does the restart of the key numbers after 65535.
-- [ ] Packets are not longer than before.
-- [ ] The two patterns in section 5.1 do not appear in encoded packets.
-- [ ] After a restart of the server, traffic continues at once, with 1 and 4 connections and with a fixed source port.
-- [ ] With data in both directions the server sends no probe replies except one per tested connection.
-- [ ] Blocking either direction of the only connection is detected within the time calculated in 2.5, also while the server keeps sending, with the defaults and with other values.
-- [ ] Probing options with invalid values, or on the wrong side, are rejected with a clear error. Without them, the defaults in 2.5 apply.
-- [ ] A client whose first ports are all blocked recovers.
-- [ ] The server never answers garbage, recorded packets, or packets with a wrong key, and they do not change the state of a client.
-- [ ] Packets of the present version do not create a client or crash the server.
-- [ ] SipHash-2-4 passes the published test vectors, on 32-bit and big-endian machines too if they can be tested.
-- [ ] CPU use at the same packet rate is measured before and after, and documented, also on the user's router.
+- [x] Every scenario in section 3 has a test in `tools/pool_test.py`, except a change of the network if it cannot be simulated.
+- [x] Every connection uses its own key; keys with zero bytes work.
+- [ ] The restart of the key numbers after 65535 works in a running client.
+- [x] Packets are not longer than before.
+- [x] The two patterns in section 5.1 do not appear in encoded packets.
+- [x] After a restart of the server, traffic continues at once, with 1 and 4 connections and with a fixed source port.
+- [x] With data in both directions the server sends no probe replies except one per tested connection.
+- [x] Blocking either direction of the only connection is detected within the time calculated in 2.5, also while the server keeps sending, with the defaults and with other values.
+- [x] Probing options with invalid values, or on the wrong side, are rejected with a clear error. Without them, the defaults in 2.5 apply.
+- [x] A client whose first ports are all blocked recovers.
+- [x] The server never answers garbage, recorded packets, or packets with a wrong key, and they do not change the state of a client.
+- [x] Packets of the present version do not create a client or crash the server.
+- [x] SipHash-2-4 passes the published test vectors on 64-bit x86.
+- [ ] The same on 32-bit and big-endian machines.
+- [x] CPU use at the same packet rate is measured before and after, and documented.
+- [ ] The same on the user's router.

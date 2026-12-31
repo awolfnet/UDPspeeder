@@ -368,6 +368,7 @@ struct dest_t {
     u64_t session_id = 0;
     unsigned char pkt_type = 0;
     unsigned char slot = 0;
+    u16_t key_number = 0;  // not used for type_slot, which takes that of the connection
 };
 
 struct fd_info_t {
