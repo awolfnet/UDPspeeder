@@ -164,7 +164,14 @@ Decided by the user on 2026-12-31: obfuscation only; the key belongs to the conn
 
 Proposed, not decided: the handling of all scenarios in section 3, steps of one minute, 5 minutes of tolerance, one hour in the list, always on without an option, the probing rules in 2.3, and the rule in 2.4.
 
-## 9. Acceptance Criteria
+## 9. Later Extensions
+
+Planned by the user, but not part of this work (decided on 2026-12-31: this scheme comes first):
+
+- **Central management.** A controller could distribute the master key. Connection keys would still be calculated from it and the time.
+- **Direct connections between clients** (hole punching, as in DMVPN). They need their own design.
+
+## 10. Acceptance Criteria
 
 - [ ] Every scenario in section 3 has a test in `tools/pool_test.py`, except a change of the network if it cannot be simulated.
 - [ ] Connections opened in different minutes use different keys; keys with zero bytes work.
