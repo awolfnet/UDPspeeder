@@ -1,6 +1,6 @@
 # User Story: A Key per Connection, with a Quiet Server
 
-Status: scheme D with its three changes was chosen by the user on 2026-12-31. Not implemented: this document is to be confirmed first. Builds on `client-session.md` and `connection-pool.md`.
+Status: scheme D with its three changes was chosen by the user on 2026-12-31. The whole design was confirmed on the same day. Implementation in progress. Builds on `client-session.md` and `connection-pool.md`.
 
 ## 1. User Story
 
@@ -47,7 +47,7 @@ connection key = expand(root key, 3, client ID (8) || key number (2))          3
 header mask    = expand(mask key, 0, IV)                                       18 bytes
 ```
 
-The user chose SipHash instead of HMAC-SHA256 for the header mask, because the clients are fixed routers. **Proposal: use it for the keys too**, so that the project needs no SHA-256. Why this is enough for obfuscation:
+The user chose SipHash instead of HMAC-SHA256 for the header mask, because the clients are fixed routers. It is used for the keys too, so that the project needs no SHA-256. Why this is enough for obfuscation:
 
 - SipHash is made so that its results do not reveal the key, and do not help to predict results for other messages. A computed connection key therefore does not give away the root key or other keys.
 - `-k` can have any length, because it is the message of the first call and not its key. Its strength is limited to 128 bits, which is what 32 random hex digits have.
@@ -78,7 +78,7 @@ type (1) | slot (1) | client ID (8) | key number (2) | packet number (6)
 | IV | Header key |
 | IV length | Header key and the last byte of the IV, before that byte is masked |
 
-The three changes to the first version of scheme D are in here: (1) the key number uses spare bytes, so packets do not grow; (2) the IV length is masked by the IV; (3) the header mask is different for every packet. Section 5 shows what (2) and (3) are for.
+The three changes to the first version of scheme D are in here: (1) the key number uses spare bytes, so packets do not grow; (2) the IV length is masked by the IV; (3) the header mask is different for every packet. Section 5.1 shows what (2) and (3) are for.
 
 A longer IV would not replace (3): XOR with an IV that is sent along leaves the same pattern at any length.
 
@@ -169,7 +169,7 @@ New rule: **if all connections of the pool have failed, a new connection is used
 
 ## 3. Scenarios
 
-These were the open questions, now with their handling under scheme D. They are to be confirmed together with this document. Scenarios 1–4 were named by the user. "Answers" are packets the server sends in addition to data. "Measured" refers to the prototype with traffic running.
+The handling was confirmed by the user on 2026-12-31. Scenarios 1–4 were named by the user. "Answers" are packets the server sends in addition to data. "Measured" refers to the prototype with traffic running.
 
 | # | Scenario | Handling | Answers | Interruption |
 |---|---|---|---|---|
@@ -192,7 +192,9 @@ These were the open questions, now with their handling under scheme D. They are 
 - Both ends must be upgraded together. The new version cannot talk to the present one.
 - Without `-k`, the keys are calculated from an empty master key: the packets look the same, but anyone with the program can decode them. The warning at startup stays. With `--disable-xor`, no keys are applied, only the IV, and changes (2) and (3) have no effect.
 
-## 5. Visible Patterns
+## 5. What an Observer Can See
+
+### 5.1 Patterns in the Bytes
 
 400000 packets of one client were encoded and compared:
 
@@ -204,6 +206,28 @@ These were the open questions, now with their handling under scheme D. They are 
 The sample captures of the old version show the first pattern too: the last byte of all tunnel packets is below 128.
 
 What remains: constant bytes in WireGuard's own header keep the second kind of pattern in the data, for the lifetime of one connection.
+
+### 5.2 How Hard Detection and Recovery Are
+
+For an observer who only captures packets. This is an assessment from the design, not measured with real detection equipment.
+
+| To detect | Difficulty | Why |
+|---|---|---|
+| It looks like no common protocol | Easy | All bytes look random, which automatic checks can notice |
+| Long and heavy traffic with one server | Easy | Addresses, volume and time cannot be hidden |
+| Several connections belong to one tunnel | Easy to medium | The headers do not link them, but 4 connections to one address that are replaced regularly do |
+| Regular sizes and timing | Medium | The IV changes the length by at most 28 bytes, which does not hide the pattern of WireGuard and FEC |
+| Statistical patterns in the bytes | Rather hard | Needs a targeted analysis. Patterns are left only in the data of a single connection |
+| That it is UDPspeeder | Very hard | No fixed mark, and the format is not known to the observer |
+| The service, by scanning | Very hard | The server does not answer unknown packets |
+
+| To recover | Difficulty |
+|---|---|
+| The outer layer, without knowing the format | Extremely hard, there is hardly a starting point |
+| The outer layer, knowing the program but not the key | Medium to rather hard. The data is only XORed, so a targeted analysis may recover a part. The header is much harder because of its mask |
+| The content inside WireGuard | Not possible in practice. This rests on WireGuard's encryption, also if the outer layer is opened |
+
+The weak point is therefore conspicuous behaviour, not recovery of the content. Stronger keys or obfuscation would gain little. Section 10 lists what could help.
 
 ## 6. Cost
 
@@ -261,12 +285,11 @@ Decided by the user on 2026-12-31:
 - The key belongs to the connection.
 - The server stays as quiet as possible, without handshake or negotiation.
 - Scheme D with changes (1) to (3).
-- SipHash instead of HMAC-SHA256 for the header mask, because the clients are fixed routers.
+- SipHash instead of HMAC-SHA256 for the header mask, because the clients are fixed routers, and for all keys too (2.1).
 - The probing rules in 2.4, including the longer detection time of up to 12.5 s.
-- The values of the probing rules can be set with options. Their names, ranges and sides in 2.5 are a proposal.
-- This document is confirmed before code is written.
-
-Proposed, to be confirmed with this document: SipHash for the keys too (2.1), the options in 2.5, the rule in 2.6, and the handling of the scenarios in section 3.
+- The values of the probing rules can be set with options. Names, defaults and sides as in 2.5.
+- When all connections have failed, a new one is used without a test (2.6).
+- The handling of the ten scenarios in section 3.
 
 ## 10. Later Extensions
 
@@ -275,12 +298,18 @@ Planned by the user, but not part of this work:
 - **Central management.** A controller could distribute the master key. The other keys would still be calculated from it.
 - **Direct connections between clients** (hole punching, as in DMVPN). They need their own design.
 
+Possible if the tunnel is throttled or blocked in practice, see section 5.2. Each costs bandwidth or complexity:
+
+- **Padding**, to hide the pattern of packet sizes.
+- **Several server IP addresses**, to spread the traffic. The options for it exist already, see `connection-pool.md`.
+- **Looking like a common protocol**, for example QUIC.
+
 ## 11. Acceptance Criteria
 
 - [ ] Every scenario in section 3 has a test in `tools/pool_test.py`, except a change of the network if it cannot be simulated.
 - [ ] Every connection uses its own key; keys with zero bytes work, and so does the restart of the key numbers after 65535.
 - [ ] Packets are not longer than before.
-- [ ] The two patterns in section 5 do not appear in encoded packets.
+- [ ] The two patterns in section 5.1 do not appear in encoded packets.
 - [ ] After a restart of the server, traffic continues at once, with 1 and 4 connections and with a fixed source port.
 - [ ] With data in both directions the server sends no probe replies except one per tested connection.
 - [ ] Blocking either direction of the only connection is detected within the time calculated in 2.5, also while the server keeps sending, with the defaults and with other values.
