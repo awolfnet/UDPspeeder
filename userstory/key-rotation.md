@@ -157,6 +157,26 @@ The prototype used a simple hash instead of HMAC and is not part of the reposito
 | Shared key changed by time slot | Dropped by the user: the key should live as long as the connection |
 | A: key from a random value sent in the probe | The server has to remember it per connection, and recovery needs a probe and its answer |
 | B: key per packet from the random IV | Needs no clock and no state, but one HMAC per packet. Remains the alternative if clocks turn out to be a problem |
+| QUIC as the transport | Set aside by the user for now (2026-12-31). Its handshake conflicts with the quiet server, and its congestion control works against FEC |
+
+### Scheme D: Header and Payload with Separate Keys
+
+Recorded on 2026-12-31 at the user's request, next to scheme C. **It is not decided whether D replaces C.** Sections 1–6 describe C. The statements about D come from reasoning and were not checked against the code or with a prototype.
+
+| Part of the packet | Key |
+|---|---|
+| Header, with a new key number of about 2–4 bytes | Header key: fixed, derived from `-k`. The server can always read the header |
+| Payload | Connection key = HMAC-SHA256(`-k`, client ID + key number). A new connection takes a new key number |
+
+Both parts stay XOR obfuscation, and strict encryption stays with WireGuard. There is no handshake, so the server stays as quiet as with C.
+
+| Compared with C (unverified) | |
+|---|---|
+| Gains | No trial of keys and no list of minutes. No dependence on clocks, so scenario 8 goes away. In scenarios 5 and 7, the first data packet is recognized, however old the connection is |
+| Costs | One more key and coding step. A few more bytes per packet. The header key never changes. After a server restart, recorded packets of any age can create an unused client entry, not only those of the last 5 minutes |
+| Independent of the scheme | The probing rules in 2.3, and the rule in 2.4: its defect with blocked ports at startup exists without connection keys |
+
+To settle if D is chosen: the size of the key number and how it is chosen, and which key covers the CRC32, the IV and the IV length. The server needs the IV and its length to read the header.
 
 ## 8. Decisions
 
