@@ -14,7 +14,7 @@ So that the obfuscation keeps changing together with the connections, without a 
 
 1. **The server stays quiet.** Setting up a key takes no packet from the server. What it cannot decode, or does not know, it drops without an answer. It answers a probe only when the client has no other way to learn whether a connection works.
 2. **Obfuscation only.** Strict encryption is left to WireGuard. The assumed observer captures packets as a black box: no source code, and no knowledge that this is UDPspeeder.
-3. **Simple code.** No new option, no key exchange, no longer packets.
+3. **Simple code.** No key exchange, no longer packets, and no option for the keys. The options in 2.5 only tune the probing; the defaults fit normal use.
 
 ### Terms
 
@@ -85,12 +85,12 @@ Today every connection is probed every 3–7 seconds while there is traffic, and
 | Situation | Probe and answer |
 |---|---|
 | Data flows in both directions | None. A data packet from the server confirms the connection |
-| The client sent data on a connection and has no confirmation for 3–7 s | Probes until one is answered, at most 5 |
+| The client sent data on a connection and has no confirmation for 3–7 s (`--probe-wait`) | Probes every 0.5 s (`--probe-interval`) until one is answered, at most 5 (`--probe-count`) |
 | Nothing was sent on the connection | None |
 | A new connection is tested before it replaces a working one | As today, normally one answer |
 | Probe of a client the server does not know | No answer, as today |
 
-A packet from the server proves only the direction to the client. If the other direction is blocked, a server can go on sending for a long time. So its data packets get two types: `0x81` means that the slot received something from the client in the last 3 seconds, and the new type `0x82` that it did not. Only `0x81` confirms a connection.
+A packet from the server proves only the direction to the client. If the other direction is blocked, a server can go on sending for a long time. So its data packets get two types: `0x81` means that the slot received something from the client in the last 3 seconds (`--confirm-window`), and the new type `0x82` that it did not. Only `0x81` confirms a connection.
 
 Probe replies in 50 seconds, prototype on loopback:
 
@@ -101,7 +101,7 @@ Probe replies in 50 seconds, prototype on loopback:
 | 4 connections, lifetime 30–60 s | 47 | 2, one per replacement |
 | 4 connections, one small packet every 12 s and its answer | 42 | 0 |
 
-The price is slower detection of a blocked connection:
+The price is slower detection of a blocked connection, with the default values:
 
 | Blocked direction | Today, at most | New, at most |
 |---|---|---|
@@ -110,7 +110,43 @@ The price is slower detection of a blocked connection:
 
 With 4 connections and `-f20:10`, blocking one of them lost no packet.
 
-### 2.5 When Everything Has Failed
+### 2.5 Options for Probing
+
+```text
+--probe-wait <min>[-<max>]     client only. Seconds without confirmation before probing starts, a random time in this range. 1-60, default: 3-7
+--probe-interval <ms>          client only. Time between two probes. 100-5000, default: 500
+--probe-count <n>              client only. Probes without an answer until the connection has failed. 1-20, default: 5
+--confirm-window <seconds>     server only. A slot heard from within this time is reported as working (0x81). 1-60, default: 3
+```
+
+An option on the wrong side, or a value outside its range, is rejected with a clear error at startup. The two sides do not have to agree on anything: the server's window only decides which of the two packet types it uses.
+
+**Longest time until a blocked connection is detected**
+
+```text
+test time          = probe count x probe interval                  default: 5 x 0.5 s = 2.5 s
+server to client   = max. probe wait + test time                   default: 7 + 2.5 = 9.5 s
+client to server   = confirm window + max. probe wait + test time   default: 3 + 7 + 2.5 = 12.5 s
+```
+
+| Setting | Server to client | Client to server |
+|---|---|---|
+| Defaults | 9.5 s | 12.5 s |
+| `--probe-wait 2-4` | 6.5 s | 9.5 s, as in the present version |
+| `--probe-wait 2-4`, and `--confirm-window 2` on the server | 6.5 s | 8.5 s |
+
+The table is calculated, not measured.
+
+What the values affect besides that:
+
+- **Shorter probe wait:** more probes and answers when data flows in one direction only, or rarely. None more while data flows both ways.
+- **Shorter confirm window:** if the client sends less often than that, the server reports `0x82`, and the client probes more often.
+- **Test time:** also applies to the test of a new connection. It must be clearly longer than the round-trip time, and fewer probes fail more often by chance on a lossy link. The client logs a warning if the test time is below 1 second.
+- **Idle tunnel:** today probing stops when there was no data for 10 seconds, which just covers the default 9.5 s. The client uses the longer of 10 seconds and maximum probe wait plus test time, so that a check can finish also with larger values. There is no option for it.
+
+The server's rule to send only on slots it heard from in the last 15 seconds does not change.
+
+### 2.6 When Everything Has Failed
 
 Today a new connection must have a probe answered before it is used, and the server answers only clients it knows. If all ports chosen at startup are blocked, the server never hears of the client, and the client never recovers: no packet in 40 s, with 1 and with 4 connections. This is a defect of the present version, independent of keys.
 
@@ -124,10 +160,10 @@ These were the open questions, now with their handling under scheme D. They are 
 |---|---|---|---|---|
 | 1 | Server just started, no connections | It listens and sends nothing. The first data packet of a client can be decoded and creates the client | 0 | None |
 | 2 | Client with 4 connections | Four key numbers, four keys. All are used from the start | 0 while data flows both ways | None |
-| 3 | Roaming: source IP or port changes | The header names client and key, whatever the address is. Replies go to the new address with the next packet. If the device changes its network and its old sockets stop working, all connections fail and are replaced (2.5) | 0; 0–1 per connection if the sockets stop working | Changed port: 2 of about 2000 packets lost (measured). Dead sockets: up to about 12.5 s (not tested) |
+| 3 | Roaming: source IP or port changes | The header names client and key, whatever the address is. Replies go to the new address with the next packet. If the device changes its network and its old sockets stop working, all connections fail and are replaced (2.6) | 0; 0–1 per connection if the sockets stop working | Changed port: 2 of about 2000 packets lost (measured). Dead sockets: up to about 12.5 s (not tested) |
 | 4 | Lifetime ends | The new connection takes the next key number, is tested, and takes over the slot. The old one receives for 10 more seconds with its own key | 1 | None (measured) |
 | 5 | Server restart while clients run | The next data packet creates the client again, however old its connection is | 0 | None after the start (measured, also with a fixed source port) |
-| 6 | A connection fails, for example a blocked port | Others carry the traffic; it is replaced after a test. If it was the only one, see 2.5 | 1; 0–1 if it was the only one | None with 4 connections and enough FEC (measured), else as in 2.4 |
+| 6 | A connection fails, for example a blocked port | Others carry the traffic; it is replaced after a test. If it was the only one, see 2.6 | 1; 0–1 if it was the only one | None with 4 connections and enough FEC (measured), else as in 2.4 |
 | 7 | Traffic resumes after a long idle time | As 5, also if the server has forgotten the client | 0 | None (measured) |
 | 8 | Wrong or jumping clock | Clocks are not used | 0 | None |
 | 9 | Scans, garbage, recorded packets | Garbage: dropped after the header check, about 0.2 µs. Recorded packets of a known client: dropped as `drop.replay`. Of an unknown client: a probe is ignored; a data packet can create an unused client entry, as today, and WireGuard drops the content | 0 | None |
@@ -180,8 +216,9 @@ The header mask is about 1.4 µs of this. At 15000 packets per second, it takes 
 
 Other changes:
 
-- `tools/pool_test.py`: the packet functions for the new format. The test `stale` expects connections to stay `failed` while everything is blocked; with 2.5 they alternate between `in use` and `failed`. The test `blocked_ports` allows 8 s for the start, which can be too short when several blocked ports are tried.
-- `client-session.md` and `connection-pool.md`: packet format, probing rules, and the rule in 2.5.
+- The probing values are constants in `client_pool.cpp` today (`check_interval_min`, `check_interval_max`, `probe_interval`, `probe_num`, `idle_time`). They become variables set in `misc.cpp`, with checks like those of `--conn-lifetime`. `-h`, `README.md` and `doc/README.zh-cn.md` describe the options.
+- `tools/pool_test.py`: the packet functions for the new format. The test `stale` expects connections to stay `failed` while everything is blocked; with 2.6 they alternate between `in use` and `failed`. The test `blocked_ports` allows 8 s for the start, which can be too short when several blocked ports are tried.
+- `client-session.md` and `connection-pool.md`: packet format, probing rules, and the rule in 2.6.
 
 The prototype is not part of the repository. The connection pool tests that do not craft packets passed with it, except `blocked_ports`, which also fails at random with the present version.
 
@@ -205,9 +242,11 @@ Decided by the user on 2026-12-31:
 - The key belongs to the connection.
 - The server stays as quiet as possible, without handshake or negotiation.
 - Scheme D with changes (1) to (3).
+- The probing rules in 2.4, including the longer detection time of up to 12.5 s.
+- The values of the probing rules can be set with options. Their names, ranges and sides in 2.5 are a proposal.
 - This document is confirmed before code is written.
 
-Proposed, to be confirmed with this document: the probing rules in 2.4, the rule in 2.5, and the handling of the scenarios in section 3.
+Proposed, to be confirmed with this document: the options in 2.5, the rule in 2.6, and the handling of the scenarios in section 3.
 
 ## 10. Later Extensions
 
@@ -224,7 +263,8 @@ Planned by the user, but not part of this work:
 - [ ] The two patterns in section 5 do not appear in encoded packets.
 - [ ] After a restart of the server, traffic continues at once, with 1 and 4 connections and with a fixed source port.
 - [ ] With data in both directions the server sends no probe replies except one per tested connection.
-- [ ] Blocking either direction of the only connection is detected within 12.5 seconds, also while the server keeps sending.
+- [ ] Blocking either direction of the only connection is detected within the time calculated in 2.5, also while the server keeps sending, with the defaults and with other values.
+- [ ] Probing options with invalid values, or on the wrong side, are rejected with a clear error. Without them, the defaults in 2.5 apply.
 - [ ] A client whose first ports are all blocked recovers.
 - [ ] The server never answers garbage, recorded packets, or packets with a wrong key, and they do not change the state of a client.
 - [ ] Packets of the present version do not create a client or crash the server.
