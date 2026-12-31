@@ -115,24 +115,24 @@ Added on 2027-01-01.
 | Command | Meaning |
 |---|---|
 | `conns list` | All connections of all clients, one row each, in use or stale |
-| `conns kill <client ip:port> [<server ip:port>]` | Ends one connection. The client replaces it |
+| `conns kill <client id>:<slot>` | Ends the connection that is in this slot now. The client replaces it |
 
 Example (illustrative):
 
 ```text
 $ speederctl -S /run/server.sock conns list
-CLIENT             SERVER             ID                SLOT  KEY  STATE   AGE  LAST RECV
-203.0.113.7:41822  198.51.100.5:5012  9f3c0a1be27d5846  0     217  in use  12s  0.1s
-203.0.113.7:53907  198.51.100.5:5077  9f3c0a1be27d5846  1     214  in use  40s  0.1s
+ID:SLOT             CLIENT             SERVER             KEY  STATE   AGE  LAST RECV
+9f3c0a1be27d5846:0  203.0.113.7:41822  198.51.100.5:5012  217  in use  12s  0.1s
+9f3c0a1be27d5846:1  203.0.113.7:53907  198.51.100.5:5077  214  in use  40s  0.1s
 2 connections, 1 client
 
-$ speederctl -S /run/server.sock conns kill 203.0.113.7:53907
-killed 203.0.113.7:53907 -> 198.51.100.5:5077
+$ speederctl -S /run/server.sock conns kill 9f3c0a1be27d5846:1
+killed 9f3c0a1be27d5846:1, 203.0.113.7:53907 -> 198.51.100.5:5077, key 214
 ```
 
-- `CLIENT` is the address the server sees, `SERVER` the listen address as in `status`. JSON gives `connections` with the fields of the connections in `client show` plus the client's `id`, and `count` and `clients`.
-- A NAT can use one address and port for several connections. If the client address matches more than one, nothing is killed, and the error asks for the server address too.
-- An unknown address fails with a clear error and exit status 1. `client kill` still removes a whole client.
+- `ID:SLOT` is the name `conns kill` takes. It is always unique, also behind a NAT, and stays the same when the connection is replaced. The output of `conns kill` therefore names the addresses and the key number of the connection it has ended.
+- `CLIENT` is the address the server sees, `SERVER` the listen address as in `status`. JSON gives `connections` with the fields of the connections in `client show` plus the client's `id`, with `id` and `slot` as separate fields, and `count` and `clients`.
+- An unknown ID or slot fails with a clear error and exit status 1. `client kill` still removes a whole client.
 
 **What `conns kill` does.** If the server only forgot the connection, the client's next packet would bring it back. So:
 
@@ -159,7 +159,7 @@ The server remembers the key number of the killed connection in its slot, so the
 - `status` also works on a client-mode instance and shows its connection pool (decided on 2026-12-31).
 - The text of `client list` shows no source port and no listen address, because one of several would be misleading, and starts with the ID (decided on 2027-01-01).
 - The text of `status` on a server shows no number of clients per listen address, for the same reason (decided on 2027-01-01).
-- `conns list` and `conns kill`, including how a kill works (section 6, decided on 2027-01-01). With `conns list`, `status` needs no column with the number of connections.
+- `conns list` and `conns kill`, including how a kill works (section 6, decided on 2027-01-01). `conns kill` takes `<client id>:<slot>`, not addresses. With `conns list`, `status` needs no column with the number of connections.
 
 ## 10. Open Questions
 
@@ -184,5 +184,5 @@ The server remembers the key number of the killed connection in its slot, so the
 - [x] The text of `status` on a server has no column `CLIENTS`. Its JSON is unchanged.
 - [x] `conns list` shows every connection of every client with both addresses, matching captured packets.
 - [x] After `conns kill`, the server sends nothing on that connection, the client replaces it within the calculated time, and the other connections go on. With 4 connections and `-f20:10`, no packet is lost.
-- [x] `conns kill` with an address that matches several connections, or none, kills nothing and fails with a clear error.
+- [x] `conns kill` ends exactly the connection in the given slot, also if several have the same client address. With an unknown ID or slot it kills nothing and fails with a clear error.
 - [x] A killed connection with a fixed source port works again after 60 seconds.

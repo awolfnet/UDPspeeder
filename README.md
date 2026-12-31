@@ -237,7 +237,7 @@ On Linux, `--mgmt-sock <path>` opens a local management socket. The `speederctl`
 ./speederctl -S /run/speederv2.sock client show 9f3c0a1be27d5846     # one client and its connections, by ID
 ./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820    # or by a current address
 ./speederctl -S /run/speederv2.sock conns list                   # all connections of all clients
-./speederctl -S /run/speederv2.sock conns kill 203.0.113.7:41822     # end one connection
+./speederctl -S /run/speederv2.sock conns kill 9f3c0a1be27d5846:1   # end one connection
 ./speederctl -S /run/speederv2.sock --json client list           # JSON for scripts and monitoring
 ./speederctl --version                                           # version of speederctl itself
 ```
@@ -253,7 +253,7 @@ ID                ADDRESS      CONNS  FIRST SEEN  LAST RECV  SESSIONS  RX PKT   
 - `LAST RECV` is the time since the last packet *from the client*. Traffic from the `-r` target does not count. A client that has gone away keeps a session open as long as the target keeps sending to it, so the idle timeouts never remove it; a large `LAST RECV` shows such a dead connection.
 - RX and TX are seen from the server: RX is received from the client, TX is sent to it. They count original packets; `client show` and the JSON output also show the FEC packets on the wire.
 - `client kill` frees the client's FEC state, sessions and sockets at once. It is meant for cleaning up dead connections: the client is not blocked, and if it keeps sending it is accepted again, with the same ID.
-- `conns kill` ends a single connection: the server drops its packets without an answer until the client has noticed and opened a new one, after at most 9.5 seconds by default. With several connections FEC repairs the loss; a client with a single one is interrupted for that time. If several connections have the same client address, add the server address shown by `conns list`.
+- `conns kill` ends a single connection: the server drops its packets without an answer until the client has noticed and opened a new one, after at most 9.5 seconds by default. With several connections FEC repairs the loss; a client with a single one is interrupted for that time. The connection is given as `<client id>:<slot>`, the first column of `conns list`; the one in the slot at that moment is ended.
 - The socket is created with mode 0600, so only the user running `speederv2` can use it. It is removed on exit; a stale socket left by a crash is replaced at the next start.
 - Only Linux is supported. `client` and `conns` commands are server only.
 - `speederctl` exit status: 0 success, 1 the server rejected the command, 2 cannot connect, 3 usage error or timeout. See `speederctl -h`.

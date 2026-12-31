@@ -47,7 +47,7 @@ All 34 tests passed on 2027-01-01, on loopback. Some results:
 | Data in both directions, or one small packet every 4 s with its answer | No probe replies |
 | Way to the server blocked, while the server goes on sending | Detected and replaced after 11.9 s with the defaults, 3.6 s with shorter values |
 | All ports chosen at the start blocked | Traffic after 8.1–9.6 s in two runs |
-| `conns kill` for one of 4 connections, `-f20:10` | Replaced after 6.1–6.9 s in three runs, no packet lost |
+| `conns kill` for one of 4 connections, `-f20:10` | Replaced after 6.1–8.9 s in several runs, no packet lost |
 | `conns kill` with a fixed source port | The connection works again after 60 s |
 
 CPU time for 12 s at 5000 packets/s of 1200 bytes with 4 connections, two runs, no packet lost:

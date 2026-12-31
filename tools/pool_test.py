@@ -1017,12 +1017,13 @@ def conns_kill():
     mine = {(c["key_number"], "127.0.0.1:%d" % c["source_port"], c["destination"]) for c in t.current()}
     check({(c["key_number"], c["addr"], c["listen"]) for c in j["connections"]} == mine and j["count"] == 4 and j["clients"] == 1, "%s" % j)
     text = t.ctl("server", "conns", "list").stdout.decode().splitlines()
-    check(len(text) == 6 and text[0].split()[:3] == ["CLIENT", "SERVER", "ID"] and text[5] == "4 connections, 1 client", "%s" % text)
+    check(len(text) == 6 and text[0].split()[:3] == ["ID:SLOT", "CLIENT", "SERVER"] and text[5] == "4 connections, 1 client", "%s" % text)
     victim = t.current()[1]
-    addr, begin = "127.0.0.1:%d" % victim["source_port"], time.time()
-    out = t.ctl("server", "conns", "kill", addr).stdout.decode()
-    check(out == "killed %s -> %s\n" % (addr, victim["destination"]), out)
-    check(t.ctl("server", "conns", "kill", addr, ok=False).returncode == 1, "killed twice")
+    addr, name, begin = "127.0.0.1:%d" % victim["source_port"], t.pool()["id"] + ":1", time.time()
+    check(text[2].split()[:3] == [name, addr, victim["destination"]], text[2])
+    out = t.ctl("server", "conns", "kill", name).stdout.decode()
+    check(out == "killed %s, %s -> %s, key %d\n" % (name, addr, victim["destination"], victim["key_number"]), out)
+    check(t.ctl("server", "conns", "kill", name, ok=False).returncode == 1, "killed twice")
     check(addr not in t.ctl("server", "conns", "list").stdout.decode(), "still listed")
     while t.current()[1]["source_port"] == victim["source_port"]:
         check(time.time() < begin + 10.5, "not replaced")
@@ -1033,7 +1034,8 @@ def conns_kill():
     check(not lost, "%d of %d lost" % (len(lost), len(traffic.sent)))
     check(not [1 for t0, port, _ in capture.tunnel(False, begin + 0.3) if port == victim["source_port"]], "the server still sent on it")
     check(t.js("server", "status")["total"]["drop"]["killed"] > 100 and t.js("server", "conns", "list")["count"] == 4, "count")
-    for args in (["kill"], ["kill", "x"], ["kill", addr], ["list", "x"], ["x"], []):
+    for args in (["kill"], ["kill", "x"], ["kill", addr], ["kill", name[:-2]], ["kill", name[:-1]], ["kill", name[:-1] + "9"], ["kill", name[:-1] + "01"],
+                 ["kill", name, "x"], ["list", "x"], ["x"], []):
         check(t.ctl("server", "conns", *args, ok=False).returncode == 1, "%s" % args)
     check(t.ctl("client", "conns", "list", ok=False).returncode == 1, "conns on a client")
     # one source address for two connections
@@ -1043,9 +1045,7 @@ def conns_kill():
     for i in (0, 1):
         s.sendto(cook(header(2, 8 + i, session, (1 << 30) + i, 500 + i)), ("127.0.0.1", 5000 + i))
     time.sleep(0.2)
-    r = t.ctl("server", "conns", "kill", addr, ok=False)
-    check(r.returncode == 1 and b"2 connections match" in r.stderr, "%s" % r)
-    t.ctl("server", "conns", "kill", addr, "127.0.0.1:5001")
+    t.ctl("server", "conns", "kill", t.pool()["id"] + ":9")
     left = [c["listen"] for c in t.js("server", "conns", "list")["connections"] if c["addr"] == addr]
     check(left == ["127.0.0.1:5000"], "%s" % left)
     # a late packet of the connection that had the slot before must not end the kill
@@ -1066,7 +1066,7 @@ def conns_kill_fixed():
     t = Tunnel(["--out-addr", "127.0.0.1:40000"], dest=["-r", "127.0.0.1:5000"])
     traffic = Traffic(pps=50)
     time.sleep(1)
-    t.ctl("server", "conns", "kill", "127.0.0.1:40000")
+    t.ctl("server", "conns", "kill", t.pool()["id"] + ":0")
     begin = time.time()
     time.sleep(1)
     # a client without any connection

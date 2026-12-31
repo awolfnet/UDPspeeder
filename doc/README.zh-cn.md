@@ -259,7 +259,7 @@ echo mode 0 > fifo.file
 ./speederctl -S /run/speederv2.sock client show 9f3c0a1be27d5846     # 按 ID 查看一个客户端和它的连接
 ./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820    # 也可以用当前地址
 ./speederctl -S /run/speederv2.sock conns list                   # 列出所有客户端的全部连接
-./speederctl -S /run/speederv2.sock conns kill 203.0.113.7:41822     # 结束其中一条连接
+./speederctl -S /run/speederv2.sock conns kill 9f3c0a1be27d5846:1   # 结束其中一条连接
 ./speederctl -S /run/speederv2.sock --json client list           # 输出 JSON，供脚本和监控使用
 ./speederctl --version                                           # speederctl 自己的版本
 ```
@@ -275,7 +275,7 @@ ID                ADDRESS      CONNS  FIRST SEEN  LAST RECV  SESSIONS  RX PKT   
 - `LAST RECV` 是距离收到**客户端**上一个包的时间，`-r` 目标发来的包不算。客户端断掉以后，只要目标服务还在往回发包，它的 session 就一直显得活跃，空闲超时清不掉它；`LAST RECV` 很大就说明是这样的死连接。
 - RX、TX 都是从服务端看：RX 是从客户端收到的，TX 是发给客户端的。统计的是原始包；`client show` 和 JSON 输出里还有线路上实际收发的 FEC 包数。
 - `client kill` 立即释放这个客户端的 FEC 状态、session 和 socket，用来清理死连接。它不会封禁客户端，客户端如果继续发包，会用同一个 ID 重新接入。
-- `conns kill` 只结束一条连接：服务端静默丢弃它的包，直到客户端发现并换一条新连接，默认最长 9.5 秒。有多条连接时靠 FEC 补上丢的包，只有一条连接时会中断这么久。如果几条连接的客户端地址相同，再加上 `conns list` 里显示的服务端地址。
+- `conns kill` 只结束一条连接：服务端静默丢弃它的包，直到客户端发现并换一条新连接，默认最长 9.5 秒。有多条连接时靠 FEC 补上丢的包，只有一条连接时会中断这么久。连接用 `<客户端 ID>:<slot>` 指定，就是 `conns list` 的第一列；结束的是当时在这个 slot 里的连接。
 - socket 的权限是 0600，只有运行 `speederv2` 的用户能用。程序退出时会删除它；程序崩溃留下的旧 socket 会在下次启动时被替换。
 - 只支持 Linux。`client` 和 `conns` 命令只能在服务端用。
 - `speederctl` 的退出码：0 成功，1 服务端拒绝了命令，2 连接不上，3 用法错误或超时。详见 `speederctl -h`。

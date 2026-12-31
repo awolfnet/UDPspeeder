@@ -378,10 +378,14 @@ static std::string cmd_client_kill(bool json, const std::string &name) {
     return reply_ok("killed " + i.addr + "\n");
 }
 
+static std::string conn_name(const client_info_t &i, const client_slot_info_t &s) {
+    return i.id + ":" + json_u64(s.slot);
+}
+
 static std::string cmd_conns_list(bool json) {
     u64_t now = get_current_time();
     vector<vector<string> > rows;
-    rows.push_back({"CLIENT", "SERVER", "ID", "SLOT", "KEY", "STATE", "AGE", "LAST RECV"});
+    rows.push_back({"ID:SLOT", "CLIENT", "SERVER", "KEY", "STATE", "AGE", "LAST RECV"});
     std::string r = "{\"connections\":[";
     int clients = 0;
     for (auto it = conn_manager.mp.begin(); it != conn_manager.mp.end(); it++) {
@@ -391,7 +395,7 @@ static std::string cmd_conns_list(bool json) {
             const client_slot_info_t &s = i.slots[k];
             if (rows.size() > 1) r += ",";
             r += "{\"id\":" + json_str(i.id) + "," + slot_json(s) + "}";
-            rows.push_back({s.addr, s.listen, i.id, json_u64(s.slot), json_u64(s.key_number), slot_state_str(s), fmt_duration(s.age_ms), fmt_duration(s.recv_idle_ms)});
+            rows.push_back({conn_name(i, s), s.addr, s.listen, json_u64(s.key_number), slot_state_str(s), fmt_duration(s.age_ms), fmt_duration(s.recv_idle_ms)});
         }
     }
     int conns = (int)rows.size() - 1;
@@ -399,33 +403,20 @@ static std::string cmd_conns_list(bool json) {
     return reply_ok(fmt_table(rows) + str_printf("%d connection%s, %d client%s\n", conns, conns == 1 ? "" : "s", clients, clients == 1 ? "" : "s"));
 }
 
-// server may be empty
-static std::string cmd_conns_kill(bool json, const std::string &client, const std::string &server) {
-    vector<std::pair<conn_info_t *, int> > found;
+// name is <client id>:<slot>. ends the connection that is in the slot now
+static std::string cmd_conns_kill(bool json, const std::string &name) {
     for (auto it = conn_manager.mp.begin(); it != conn_manager.mp.end(); it++) {
-        for (int k = 0; k < max_slot_num; k++) {
-            const server_slot_t &s = it->second->slots[k];
-            if (!s.known || addr_to_string(s.addr) != client) continue;
-            if (!server.empty() && addr_to_string(s.listen_addr) != server) continue;
-            found.push_back(std::make_pair(it->second, k));
+        conn_info_t &c = *it->second;
+        client_info_t i = get_client_info(c, get_current_time());
+        for (size_t k = 0; k < i.slots.size(); k++) {
+            const client_slot_info_t &s = i.slots[k];
+            if (conn_name(i, s) != name) continue;
+            c.slots[s.slot].kill();
+            std::string text = "killed " + name + ", " + s.addr + " -> " + s.listen + ", key " + json_u64(s.key_number) + "\n";
+            mylog(log_info, "by mgmt: %s", text.c_str());
+            if (json) return reply_ok("{\"id\":" + json_str(i.id) + "," + slot_json(s) + "}\n");
+            return reply_ok(text);
         }
-    }
-    std::string name = server.empty() ? client : client + " -> " + server;
-    if (found.empty()) return reply_err("no such connection: " + name);
-    if (found.size() > 1)
-        return reply_err(str_printf("%d connections match %s, ", (int)found.size(), name.c_str()) +
-                         (server.empty() ? "give the server address too" : "use client kill"));
-
-    conn_info_t &c = *found[0].first;
-    int slot = found[0].second;
-    client_info_t i = get_client_info(c, get_current_time());
-    for (size_t k = 0; k < i.slots.size(); k++) {
-        const client_slot_info_t &s = i.slots[k];
-        if (s.slot != slot) continue;
-        c.slots[slot].kill();
-        mylog(log_info, "connection %s -> %s of client %s killed by mgmt\n", s.addr.c_str(), s.listen.c_str(), i.id.c_str());
-        if (json) return reply_ok("{\"id\":" + json_str(i.id) + "," + slot_json(s) + "}\n");
-        return reply_ok("killed " + s.addr + " -> " + s.listen + "\n");
     }
     return reply_err("no such connection: " + name);
 }
@@ -705,10 +696,10 @@ static std::string handle_request(std::string line) {
     }
 
     if (cmd == "conns") {
-        const char *usage = "usage: conns list | conns kill <client addr> [<server addr>]";
+        const char *usage = "usage: conns list | conns kill <client id>:<slot>";
         if (program_mode != server_mode) return reply_err("conns commands are only available in server mode");
         if (v.size() == 3 && v[2] == "list") return cmd_conns_list(json);
-        if ((v.size() == 4 || v.size() == 5) && v[2] == "kill") return cmd_conns_kill(json, v[3], v.size() == 5 ? v[4] : "");
+        if (v.size() == 4 && v[2] == "kill") return cmd_conns_kill(json, v[3]);
         return reply_err(usage);
     }
 
