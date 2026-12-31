@@ -1,152 +1,177 @@
-# User Story: Time-Based Rotation of the XOR Key
+# User Story: A Time-Based Key per Connection, with a Quiet Server
 
-Status: design draft for review, not implemented. Builds on `client-session.md`.
+Status: design draft for review, not implemented. Builds on `client-session.md` and `connection-pool.md`. Replaces the earlier draft that changed one shared key by time slot.
 
 ## 1. User Story
 
 As an administrator running UDPspeeder2 with WireGuard inside,
 
-I want both ends to change the XOR key regularly, calculated from the shared `-k` and the current time,
+I want every connection to use a key calculated from `-k` and the time the connection was opened, and the server to send nothing that is not needed,
 
-So that the obfuscation does not use the same key forever, without negotiation, extra packets or a new packet format.
+So that the obfuscation keeps changing together with the connections, without a handshake or negotiation that an observer could see.
 
-## 2. Background
+### Principles
 
-Today `-k` is applied to every packet as it is, for as long as it is configured. XOR is weak by design (`client-session.md`, section 6): someone who knows the packet format can compute the key from captured packets, and it then opens all earlier and later traffic of the tunnel's outer layer.
-
-With rotation, both ends derive a key per time slot, like TOTP derives codes.
-
-| | Effect of rotation |
-|---|---|
-| A key computed from captured packets | Works only for its time slot. `-k` itself and other keys cannot be derived from it |
-| Constant relations between the bytes of a client's packets, caused by the fixed key and client ID | Last for one time slot instead of forever |
-| Recorded packets after a server restart | Rejected once their slot is over. Today a restarted server accepts them |
-| An observer who does not know the packet format | No visible difference: the random IV already makes every packet look random |
-| An observer who computes the key of every slot again | Not stopped. They can still read the header and forge packets |
-
-This is obfuscation, not security. Confidentiality and authentication are left to WireGuard.
-
-### Scope
-
-In scope: key derivation, an option for the period, handling of clock differences, `speederctl` output.
-
-Out of scope: authenticated encryption, forward secrecy, keys per client, setting the clock or measuring time over the tunnel.
+1. **The server stays quiet.** Setting up a key takes no packet from the server. What it cannot decode, or does not know, it drops without an answer. It answers a probe only when the client has no other way to learn whether a connection works.
+2. **Obfuscation only.** Strict encryption is left to WireGuard. The assumed observer captures packets as a black box: no source code, and no knowledge that this is UDPspeeder.
+3. **Simple code.** No new packet fields, no option, no key exchange.
 
 ### Terms
 
 | Term | Meaning |
 |---|---|
 | Master key | The string given with `-k` |
-| Period | Length of a time slot in seconds, T |
-| Time slot | Unix time divided by T, rounded down. Not to be confused with the slots of the connection pool |
-| Slot key | The 32-byte XOR key of one time slot |
+| Minute | Unix time divided by 60, rounded down |
+| Connection key | The 32-byte XOR key of a connection, fixed from its opening to its end |
+| Confirmed | The client has proof that a connection works in both directions |
 
-## 3. Workflow
+## 2. How It Works
 
-### 3.1 Option
-
-```text
---key-rotate <seconds>    Change the XOR key every <seconds>, 60-86400. Must be the same on both sides. Default: 0, off.
-```
-
-- Recommended: 600.
-- Off by default, because rotation makes the tunnel depend on both clocks. Without the option, packets are exactly as in `client-session.md`.
-- Both ends need the same value. Turning it on or off, or changing the value, has to happen on the server and all its clients at the same time.
-- Rejected without `-k` and together with `--disable-xor`.
-- `-k` should be random, for example 32 hex digits. A short password can be guessed offline from one slot key.
-
-### 3.2 Slot Key
+### 2.1 Key
 
 ```text
-slot number = floor(Unix time / T)
-slot key    = HMAC-SHA256(master key, "udpspeeder-xor" || slot number as 8 bytes, big endian)
+connection key = HMAC-SHA256(master key, "udpspeeder-xor" || minute of opening as 8 bytes, big endian)
 ```
 
-All 32 bytes are used. The packet format, its size and the header do not change.
+It replaces `-k` in the XOR step, in both directions of the connection. The random IV, the CRC32 and the packet size do not change. The key of a running connection never changes. A connection gets a new key by being replaced, which the pool does anyway.
 
-### 3.3 Sending and Receiving
+Connections opened in the same minute have the same key, also those of different clients. The observer cannot see this, because every packet has its own random IV.
 
-- A packet is encoded with the key of the sender's time slot at the moment it is sent. This is also right for packets delayed by `-j` or `-i`.
-- The receiver accepts the keys of its current, previous and next slot. The CRC32 shows which one is right. A packet that fits none is dropped as `drop.invalid`, as with a wrong key today.
-- No packet is lost at a change of slot, whatever the order of arrival.
-- Replacing connections and changing keys are independent.
+### 2.2 How the Server Finds the Key
 
-### 3.4 Clock Differences
+No packet says which key it uses. The server tries, in this order:
 
-The clocks may differ by up to one period, less the network delay: with T = 600, almost 10 minutes. Time zones do not matter. A larger difference stops the tunnel completely, in both directions, until the clocks are right. No restart is needed then.
+1. The minutes in use: those of connections it has received valid packets from in the last hour, most recently used first, at most 256.
+2. The current minute and the 5 before and after it.
 
-Rules for operation, also for the documentation:
+A trial does not decode the packet. It decodes only the few header bytes that are known in advance (IV length 4–32, packet type, slot below 16, two zero bytes at the start of the packet number). Only a key that fits is used for the full decoding with CRC32. So the packet is not destroyed by failed trials, and trials are cheap:
 
-- Both ends need NTP or another time source, and it must not depend on the tunnel. Otherwise a device with a wrong clock can never correct it.
-- Devices without a battery-backed clock, such as many routers, start with a wrong time. The tunnel comes up after their first time synchronization.
-
-There is no automatic fallback to the fixed key, and no packet carries a time slot in clear. The first would bring back the fixed key whenever somebody blocks packets, the second would add a visible pattern.
-
-### 3.5 Diagnosis
-
-The server's drop counter alone cannot tell a wrong clock from a wrong key. Therefore:
-
-- **While the tunnel works:** when the peer changes to a new slot, the receiver compares its own clock with the start of that slot. This gives the clock difference to about the time between two packets plus the network delay, once per period, without extra data. If it exceeds a quarter of T, a warning is logged.
-- **When it does not work:** at most once every 10 seconds, a packet that fits no accepted key is also tried with the 100 slots before and after. If one fits, the clock difference is known. The packet is still dropped. With T = 600 this covers about 16 hours each way, enough for a clock that was set to local time instead of UTC. A clock that is off by years is not recognized.
-- **On the client:** if the server's clock differs too much, or its own does, the client receives nothing it could check, because the server drops its packets. Its warning about unanswered connections then mentions the clock.
-
-`speederctl` output:
-
-| Command | Addition |
+| Measured on the development machine, 1300 bytes of payload | |
 |---|---|
-| `status`, both ends | The system time in UTC, the period, and the time until the next change. On the client also the clock difference to the server |
-| `status`, server | The last packet recognized as sent with a wrong clock: its source, the difference, and how long ago |
-| `client show` | The client's clock difference |
+| One trial | 5 ns |
+| Full decoding | 2.2 µs |
+| Wrong keys that passed a trial | 0 of 20 million |
 
-```text
-time          2026-12-31 06:10:42 UTC
-key rotation  every 600s, next in 9m18s
-wrong clock   203.0.113.7:41822 is 3h02m behind (4.0s ago)
-```
+The server keeps no table from address to key. It keeps the list of minutes, and for each slot the minute of its last valid packet, which it uses for replies.
 
-JSON gives `time`, `key_rotation` with `period_ms` and `next_ms`, `clock_diff_ms` and `wrong_clock`; `null` where nothing is known. A positive difference means that the peer's clock is ahead. The lines are left out when rotation is off. Keys are never shown.
+### 2.3 When the Server Answers
 
-## 4. Implementation Guide
+Today every connection is probed every 3–7 seconds while there is traffic, and the server answers each probe. New rules:
+
+| Situation | Probe and answer |
+|---|---|
+| Data flows in both directions | None. A data packet from the server confirms the connection |
+| The client sent data on a connection and has no confirmation for 3–7 s | Probes until one is answered, at most 5 |
+| Nothing was sent on the connection | None |
+| A new connection is tested before it replaces a working one | As today, normally one answer |
+| Probe of a client the server does not know | No answer, as today |
+
+A packet from the server proves only the direction to the client. If the other direction is blocked, a server can go on sending for a long time. So its data packets get two types: `0x81` means that the slot received something from the client in the last 3 seconds, and the new type `0x82` that it did not. Only `0x81` confirms a connection. The type is inside the obfuscation.
+
+Probe replies in 50 seconds, prototype on loopback:
+
+| Traffic | Today | New |
+|---|---|---|
+| 1 connection, both directions | 10 | 0 |
+| 4 connections, both directions | 43 | 0 |
+| 4 connections, lifetime 30–60 s | 47 | 2, one per replacement |
+| 4 connections, one small packet every 12 s and its answer | 42 | 0 |
+
+The price is slower detection of a blocked connection:
+
+| Blocked direction | Today, at most | New, at most | Measured, today / new |
+|---|---|---|---|
+| Client to server | 9.5 s | 12.5 s | 4.8 / 7.9 s |
+| Server to client | 9.5 s | 9.5 s | 4.2 / 7.0 s |
+
+With 4 connections and `-f20:10`, blocking one of them still lost no packet (47667 sent).
+
+### 2.4 When Everything Has Failed
+
+Today a new connection must have a probe answered before it is used, and the server answers only clients it knows. After a server restart, a connection with an old key cannot introduce the client, and the new connection is never answered: the tunnel stays down for good. The prototype confirmed this.
+
+New rule: **if all connections of the pool have failed, a new connection is used at once, without a test**, as at startup. Its first data packet creates the client on the server. No extra answer is needed.
+
+This also fixes a defect in the current version, independent of keys: if all ports chosen at startup are blocked, the client never recovers (reproduced: no packet in 40 s, with 1 and with 4 connections). With the new rule it took 6 s.
+
+A connection with a fixed port in `--out-addr` cannot be replaced and is not checked today. It is now checked like the others. When it has failed, it keeps its socket and takes the key of the current minute.
+
+## 3. Scenarios
+
+"Answers" are packets the server sends in addition to data. Times are from the prototype, with traffic running.
+
+| # | Scenario | What happens | Answers | Interruption |
+|---|---|---|---|---|
+| 1 | Server just started, no connections | It listens and sends nothing. The first data packet of a client is found by the current minutes, creates the client, and puts its minute in the list | 0 | None |
+| 2 | Client with 4 connections | All are used from the start, normally with the same key. The server finds it at the first trial | 0 while data flows both ways | None |
+| 3a | Roaming: a NAT changes source IP or port | The key is in the list whatever the address is, and the session ID identifies the client. Replies go to the new address with the next packet | 0 | None: 2 of about 2000 packets lost, on a 9 s old connection outside the accepted minutes |
+| 3b | Roaming: the device changes its network | Its old sockets may stop working. All connections fail and are replaced (2.4) | 0–1 per connection | Up to about 12.5 s, as in 2.3 |
+| 4 | Lifetime ends | The new connection gets the key of its minute, is tested, and takes over the slot. The old one receives for 10 more seconds with its own key | 1 | None |
+| 5a | Server restart, connections opened less than 5 minutes ago | Found by the current minutes. With a lifetime of 30–60 s this is always the case | 0 | None after the start |
+| 5b | Server restart, older connections | The server drops their packets silently. The client finds them failed and opens new ones | 0–1 per connection | 7–9 s |
+| 6 | A connection fails, for example a blocked port | Others carry the traffic; it is replaced after a test. With one connection, see 2.4 | 1 | None with 4 connections and enough FEC, else as in 2.3 |
+| 7a | Traffic resumes after less than an hour of silence | The minute is still in the list | 0 | None |
+| 7b | After more than an hour | As 5b, unless the connection is young enough | 0–1 per connection | 7–9 s |
+| 8 | Wrong or jumping clock | Section 4 | 0 | See there |
+| 9 | Scans and garbage | No key fits, dropped as `drop.invalid`. At most 267 trials, about 1.3 µs | 0 | None |
+| 10 | Recorded packets sent again | Known client: dropped as `drop.replay`. Unknown client: a probe is ignored; a data packet no older than about 5 minutes can create an unused client entry, and WireGuard drops the content | 0 | None |
+| 11 | Client restart | New session ID, new connections, key of the current minute. The old entry times out | 0 | None after the start |
+
+## 4. Clocks
+
+Both ends must know the time, but only when a connection is opened.
+
+- Differences up to 5 minutes always work. The prototype ran without loss at 290 s in either direction. Time zones do not matter.
+- With a larger difference, the server drops everything and the tunnel does not come up (confirmed at 420 s). Nothing tells the client why, because the server stays quiet. The client's warning about failed connections therefore mentions the clock.
+- When the clock is corrected later, the next replacement of the failed connections uses the right time. No restart is needed.
+- A clock that jumps while the tunnel runs does not affect open connections: their minutes are in the server's list. New connections need clocks that agree again.
+- Devices without a battery-backed clock, such as many routers, need NTP that does not go through the tunnel.
+
+## 5. Limits
+
+- Someone who knows the packet format can compute the key of a minute from captured packets, and read or forge the outer layer of connections opened in that minute. `-k` and other keys do not follow from it, provided that `-k` is random, for example 32 hex digits.
+- An observer still sees packet sizes, timing, the addresses, and that all bytes look random.
+- Both ends must be upgraded together. The new version cannot talk to the present one.
+- Without `-k`, or with `--disable-xor`, there are no connection keys, as today.
+
+## 6. Implementation Guide
 
 | Finding | Where | Consequence |
 |---|---|---|
-| The key is a string that ends at the first zero byte | `encrypt_0()`, `decrypt_0()` in `packet.cpp` | A slot key can contain zero bytes, about 12% of them do. Pass the length, or the key is cut short, or even empty |
-| `de_cook()` decodes in place | `packet.cpp` | A failed attempt destroys the packet. Keep a copy for the other attempts |
-| Only `do_cook()` and `de_cook()` use the key, both called right when a packet is sent or received | `my_send()`, `local_listen_cb()`, `remote_cb()` | The change stays in one place. `de_cook()` has to report which slot matched |
-| `get_current_time()` is monotonic | `common.cpp` | Use the system time (`time()`) for the slot, at every packet, so that a corrected clock takes effect at once |
-| There is no hash function in the project | - | Add a small SHA-256 and HMAC without a new library, checked with the test vectors of RFC 4231 |
+| The key is a string that ends at the first zero byte | `encrypt_0()`, `decrypt_0()` in `packet.cpp` | Connection keys can contain zero bytes; use the fixed length of 32 |
+| A packet is encoded before its slot's connection is chosen | `my_send()` | Choose the connection first. Queued packets then get the key of the connection they really leave on |
+| Control packets and probe replies name a socket or address, not a slot | `dest_t` | Add the minute to `dest_t`. A reply to a probe uses the probe's minute |
+| `tick()` returns early for a fixed source port | `client_pool.cpp` | Needed for the rule in 2.4 |
+| `get_current_time()` is monotonic | `common.cpp` | Use `time()` for the minute |
+| There is no hash function in the project | - | Add a small SHA-256 and HMAC without a library, checked with RFC 4231. Cache keys by minute |
 
-Cost, measured on the development machine for a 1341-byte packet: 1.9 µs per attempt, including the CRC, and 0.01 µs for the copy.
+The test `stale` in `tools/pool_test.py` expects connections to stay `failed` while everything is blocked. With 2.4 they alternate between `in use` and `failed`; the test has to follow. Tests that craft packets need the new key.
 
-- Normal packets fit at the first attempt, if the current slot's key is tried first. With a constant clock difference, the key that fitted last is tried first.
-- Garbage and wrong keys cost three attempts instead of one. A flood of such packets costs up to three times the CPU of today.
-- The search in section 3.5 takes about 200 attempts, less than 0.5 ms, once in 10 seconds.
-- Keys are calculated only when the slot changes. Keep the three accepted ones.
-- Three attempts triple the chance that a random packet passes the CRC32, to about 1 in 1.4 billion. The header check follows.
+The prototype used a simple hash instead of HMAC and is not part of the repository. HMAC runs once per minute in use, so the results do not depend on it.
 
-Calculate the slot from a time passed as a parameter, so that unit tests can cover changes and clock differences.
+## 7. Other Schemes Considered
 
-## 5. Relation to Other User Stories
+| Scheme | Why not |
+|---|---|
+| Shared key changed by time slot | Dropped by the user: the key should live as long as the connection |
+| A: key from a random value sent in the probe | The server has to remember it per connection, and recovery needs a probe and its answer |
+| B: key per packet from the random IV | Needs no clock and no state, but one HMAC per packet. Remains the alternative if clocks turn out to be a problem |
 
-- `client-session.md`: its limits in section 6 stay, but a computed key no longer works after its slot.
-- `speederctl-connections.md`: `status` and `client show` gain the fields of section 3.5.
+## 8. Decisions
 
-## 6. Decisions
+Decided by the user on 2026-12-31: obfuscation only; the key belongs to the connection and is calculated from `-k` and the time of opening; the server stays as quiet as possible, without handshake or negotiation.
 
-- Rotation is only for obfuscation; strict encryption is left to WireGuard (decided on 2026-12-31).
+Proposed: steps of one minute, 5 minutes of tolerance, one hour in the list, always on without an option, the probing rules in 2.3, and the rule in 2.4.
 
-Proposed with this design: option name and range, off by default, recommended period of 600 seconds, tolerance of one period.
+## 9. Acceptance Criteria
 
-## 7. Acceptance Criteria
-
-- [ ] Without `--key-rotate`, packets are compatible with a version that does not have the option.
-- [ ] With it, traffic runs over at least 10 key changes without loss, in both directions, also with `-j` and with 4 connections being replaced.
-- [ ] A packet captured in one slot is rejected by a restarted server two slots later.
-- [ ] With clocks up to 90% of a period apart, in either direction, no packet is lost.
-- [ ] With clocks further apart, the server drops the packets, logs the clock difference, and `speederctl status` shows it. After correcting the clock, traffic resumes without a restart.
-- [ ] Different periods, or the option on only one end, do not crash either end and are counted as `drop.invalid`.
-- [ ] Slot keys with zero bytes work, including one that starts with a zero byte.
+- [ ] Every scenario in section 3 has a test in `tools/pool_test.py`, except 3b if it cannot be simulated.
+- [ ] Connections opened in different minutes use different keys; keys with zero bytes work.
+- [ ] With data in both directions the server sends no probe replies except one per tested connection.
+- [ ] Blocking either direction of the only connection is detected within 12.5 seconds, also while the server keeps sending.
+- [ ] After a restart of the server, connections older than 5 minutes recover, with 1 and 4 connections and with a fixed source port.
+- [ ] A client whose first ports are all blocked recovers.
+- [ ] The server never answers garbage, recorded packets, or packets with a wrong key.
 - [ ] HMAC-SHA256 passes the RFC 4231 test vectors.
-- [ ] CPU use at the same packet rate is not noticeably higher than without rotation.
-- [ ] Invalid values, a missing `-k`, and `--disable-xor` are rejected with a clear error.
-- [ ] `-h`, `README.md` and `doc/README.zh-cn.md` describe the option and the rules for clocks.
+- [ ] CPU use at the same packet rate is not noticeably higher than before.
+- [ ] `-h`, `README.md` and `doc/README.zh-cn.md` describe the need for correct clocks.

@@ -105,7 +105,7 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 - `client-management-cli.md` decided that clients are identified only by IP:port and that no client ID is added. This story replaces that decision.
 - `port-hopping-phase1-multi-listen.md` requires an unchanged client to work with the server, and identifies clients by source address. Both end with this story; the listen options stay as they are.
 - `p2p-policy-based-ip-tunnel.md` needs the server to follow the client's address. Section 3.3 provides it.
-- `key-rotation.md` (draft) changes the XOR key by time, which shortens how long a computed key is useful.
+- `key-rotation.md` (draft) gives each connection its own time-based XOR key, which limits what a computed key opens.
 - `server-status-query.md`: packets rejected as repeated or too old get a new counter, `drop.replay`, and keepalives and probes with an unknown session ID get `drop.unknown_session`. Accepted keepalives and probes are not counted as traffic.
 
 ## 6. Known Limits
