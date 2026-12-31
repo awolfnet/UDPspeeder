@@ -24,19 +24,34 @@ So that the obfuscation keeps changing together with the connections, without a 
 | Client ID | The random 64-bit session ID of a client process, in every header |
 | Key number | 16-bit number of a connection, counted by the client |
 | Connection key | 32-byte XOR key of one connection, fixed from its opening to its end |
-| Header key | 32-byte key derived from the master key, the same for all packets |
-| Header mask | 18 bytes calculated from the header key and the IV, different for every packet |
+| Root key | 16 bytes calculated from the master key, only used to derive the other keys |
+| Header key | 32-byte XOR key for the IV and its length, the same for all packets |
+| Mask key | 16-byte SipHash key for the header mask, the same for all packets |
+| Header mask | 18 bytes calculated from the mask key and the IV, different for every packet |
 | Confirmed | The client has proof that a connection works in both directions |
 
 ## 2. How It Works
 
 ### 2.1 Keys
 
+All keys and the mask come from one function, **SipHash-2-4** with its 128-bit key and 64-bit result. Longer outputs are put together from several calls with a block number:
+
 ```text
-header key     = HMAC-SHA256(master key, "udpspeeder-header")
-connection key = HMAC-SHA256(master key, "udpspeeder-conn" || client ID (8) || key number (2))
-header mask    = first 18 bytes of HMAC-SHA256(header key, IV)
+expand(key, label, message) = SipHash(key, label (1) || 0 (1) || message)
+                           || SipHash(key, label (1) || 1 (1) || message) || ...   cut to the length needed
+
+root key       = expand(16 zero bytes, 0, master key)                          16 bytes
+header key     = expand(root key, 1, "")                                       32 bytes
+mask key       = expand(root key, 2, "")                                       16 bytes
+connection key = expand(root key, 3, client ID (8) || key number (2))          32 bytes
+header mask    = expand(mask key, 0, IV)                                       18 bytes
 ```
+
+The user chose SipHash instead of HMAC-SHA256 for the header mask, because the clients are fixed routers. **Proposal: use it for the keys too**, so that the project needs no SHA-256. Why this is enough for obfuscation:
+
+- SipHash is made so that its results do not reveal the key, and do not help to predict results for other messages. A computed connection key therefore does not give away the root key or other keys.
+- `-k` can have any length, because it is the message of the first call and not its key. Its strength is limited to 128 bits, which is what 32 random hex digits have.
+- It does not make a short or guessable `-k` safe. Neither would a single HMAC.
 
 Numbers are big endian. The client takes the next key number for every connection it opens, including those that are only tested. After 65536 connections the numbers start again, about 8 days with 4 connections of 30–60 s. This does no harm. A restarted client has a new client ID, and therefore new keys.
 
@@ -61,7 +76,7 @@ type (1) | slot (1) | client ID (8) | key number (2) | packet number (6)
 | Header | The IV, repeated as today, and the header mask |
 | Data and CRC32 | The IV, repeated as today, and the connection key |
 | IV | Header key |
-| IV length | Header key and the last byte of the IV |
+| IV length | Header key and the last byte of the IV, before that byte is masked |
 
 The three changes to the first version of scheme D are in here: (1) the key number uses spare bytes, so packets do not grow; (2) the IV length is masked by the IV; (3) the header mask is different for every packet. Section 5 shows what (2) and (3) are for.
 
@@ -166,7 +181,7 @@ These were the open questions, now with their handling under scheme D. They are 
 | 6 | A connection fails, for example a blocked port | Others carry the traffic; it is replaced after a test. If it was the only one, see 2.6 | 1; 0–1 if it was the only one | None with 4 connections and enough FEC (measured), else as in 2.4 |
 | 7 | Traffic resumes after a long idle time | As 5, also if the server has forgotten the client | 0 | None (measured) |
 | 8 | Wrong or jumping clock | Clocks are not used | 0 | None |
-| 9 | Scans, garbage, recorded packets | Garbage: dropped after the header check, about 0.2 µs. Recorded packets of a known client: dropped as `drop.replay`. Of an unknown client: a probe is ignored; a data packet can create an unused client entry, as today, and WireGuard drops the content | 0 | None |
+| 9 | Scans, garbage, recorded packets | Garbage: dropped after the header check, less than 0.1 µs. Recorded packets of a known client: dropped as `drop.replay`. Of an unknown client: a probe is ignored; a data packet can create an unused client entry, as today, and WireGuard drops the content | 0 | None |
 | 10 | Client restart | New client ID and new keys. The old entry times out | 0 | None after the start |
 
 ## 4. Limits
@@ -192,20 +207,24 @@ What remains: constant bytes in WireGuard's own header keep the second kind of p
 
 ## 6. Cost
 
-On the development machine, 1300 bytes of payload:
+Prototype on the development machine (64-bit x86), 1300 bytes of payload:
 
 | | Encode | Decode |
 |---|---|---|
-| Today | 2.8–3.0 µs | 2.4–2.7 µs |
-| D, simple HMAC without optimization | 3.8 µs | 4.3 µs |
+| Present version | 2.9 µs | 2.4 µs |
+| D without a header mask | 2.4–2.5 µs | 2.9–3.0 µs |
+| **D with SipHash** | **2.5 µs** | **3.0 µs** |
+| D with HMAC-SHA256, not optimized | 3.8 µs | 4.3 µs |
 
-The header mask is about 1.4 µs of this. At 15000 packets per second, it takes about 2% of one core per direction. Slow routers were not measured. If they need it, the mask could later use a faster function such as SipHash; that would be another change of the format on both ends.
+- The header mask alone takes 0.08 µs with a 4-byte IV and 0.16 µs with a 32-byte IV, about a tenth of the HMAC used before. Together, encoding and decoding cost about the same as in the present version.
+- 316 of 2 million random packets passed the header check, and none passed the CRC32.
+- **Not measured: routers.** SipHash calculates with 64-bit numbers, so 32-bit CPUs (MIPS, older ARM) need several times more steps for it. It has to be measured on the user's router before deployment.
 
 ## 7. Implementation Guide
 
 | Finding | Where | Consequence |
 |---|---|---|
-| There is no hash function in the project | - | Add SHA-256 and HMAC in a file of their own, without a library, checked with RFC 4231 |
+| There is no hash function in the project | - | Add SipHash-2-4, about 30 lines without a library, checked with the test vectors of its authors. The CRC32 stays as the check for damaged packets |
 | The key is a string that ends at the first zero byte | `encrypt_0()`, `decrypt_0()` in `packet.cpp` | New keys can contain zero bytes; use the fixed length of 32 |
 | The whole packet is decoded with one key, then the header is read | `de_cook()`, `get_session_header()` | Header first, then the rest, as in 2.3 |
 | A packet number of 2^48 or more is invalid | `max_packet_number` in `packet.h` | The two bytes now hold the key number; the check goes away. Header check and CRC32 filter packets of older versions |
@@ -220,7 +239,7 @@ Other changes:
 - `tools/pool_test.py`: the packet functions for the new format. The test `stale` expects connections to stay `failed` while everything is blocked; with 2.6 they alternate between `in use` and `failed`. The test `blocked_ports` allows 8 s for the start, which can be too short when several blocked ports are tried.
 - `client-session.md` and `connection-pool.md`: packet format, probing rules, and the rule in 2.6.
 
-The prototype is not part of the repository. The connection pool tests that do not craft packets passed with it, except `blocked_ports`, which also fails at random with the present version.
+The prototype is not part of the repository. With SipHash, its results agreed with two of the published test vectors, the 12 connection pool tests that were run passed, and traffic continued at once after a server restart and after a long pause. `blocked_ports` failed with the earlier HMAC prototype and was not run again; it also fails at random with the present version.
 
 Not tested: WireGuard inside, real networks, slow routers.
 
@@ -242,11 +261,12 @@ Decided by the user on 2026-12-31:
 - The key belongs to the connection.
 - The server stays as quiet as possible, without handshake or negotiation.
 - Scheme D with changes (1) to (3).
+- SipHash instead of HMAC-SHA256 for the header mask, because the clients are fixed routers.
 - The probing rules in 2.4, including the longer detection time of up to 12.5 s.
 - The values of the probing rules can be set with options. Their names, ranges and sides in 2.5 are a proposal.
 - This document is confirmed before code is written.
 
-Proposed, to be confirmed with this document: the options in 2.5, the rule in 2.6, and the handling of the scenarios in section 3.
+Proposed, to be confirmed with this document: SipHash for the keys too (2.1), the options in 2.5, the rule in 2.6, and the handling of the scenarios in section 3.
 
 ## 10. Later Extensions
 
@@ -268,5 +288,5 @@ Planned by the user, but not part of this work:
 - [ ] A client whose first ports are all blocked recovers.
 - [ ] The server never answers garbage, recorded packets, or packets with a wrong key, and they do not change the state of a client.
 - [ ] Packets of the present version do not create a client or crash the server.
-- [ ] HMAC-SHA256 passes the RFC 4231 test vectors.
-- [ ] CPU use at the same packet rate is measured before and after, and documented.
+- [ ] SipHash-2-4 passes the published test vectors, on 32-bit and big-endian machines too if they can be tested.
+- [ ] CPU use at the same packet rate is measured before and after, and documented, also on the user's router.
