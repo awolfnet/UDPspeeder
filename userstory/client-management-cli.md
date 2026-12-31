@@ -101,7 +101,7 @@ client show <ip:port>        details of one client
 client kill <ip:port>        disconnect one client
 ```
 
-Example output of `client list` (illustrative):
+Example output of `client list` (illustrative; the columns have changed since, see `speederctl-connections.md`):
 
 ```text
 ADDRESS               LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES

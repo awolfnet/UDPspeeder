@@ -101,7 +101,7 @@ Today every connection is probed every 3–7 seconds while there is traffic, and
 |---|---|
 | Data flows in both directions | None. A data packet from the server confirms the connection |
 | The client sent data on a connection and has no confirmation for 3–7 s (`--probe-wait`) | Probes every 0.5 s (`--probe-interval`) until one is answered, at most 5 (`--probe-count`) |
-| Nothing was sent on the connection | None |
+| Nothing was sent on the connection | None. If data arrives on it, the client sends a keepalive every 5 s, which needs no answer. Otherwise the server would stop using it after 15 s |
 | A new connection is tested before it replaces a working one | As today, normally one answer |
 | Probe of a client the server does not know | No answer, as today |
 
@@ -261,6 +261,7 @@ Other changes:
 
 - The probing values are constants in `client_pool.cpp` today (`check_interval_min`, `check_interval_max`, `probe_interval`, `probe_num`, `idle_time`). They become variables set in `misc.cpp`, with checks like those of `--conn-lifetime`. `-h`, `README.md` and `doc/README.zh-cn.md` describe the options.
 - `tools/pool_test.py`: the packet functions for the new format. The test `stale` expects connections to stay `failed` while everything is blocked; with 2.6 they alternate between `in use` and `failed`. The test `blocked_ports` allows 8 s for the start, which can be too short when several blocked ports are tried.
+- `speederctl` shows key numbers, confirmations, running probes, and the values of 2.5, see `speederctl-connections.md`, section 5. Keys are never shown.
 - `client-session.md` and `connection-pool.md`: packet format, probing rules, and the rule in 2.6.
 
 The prototype is not part of the repository. With SipHash, its results agreed with two of the published test vectors, the 12 connection pool tests that were run passed, and traffic continued at once after a server restart and after a long pause. `blocked_ports` failed with the earlier HMAC prototype and was not run again; it also fails at random with the present version.
@@ -290,6 +291,7 @@ Decided by the user on 2026-12-31:
 - The values of the probing rules can be set with options. Names, defaults and sides as in 2.5.
 - When all connections have failed, a new one is used without a test (2.6).
 - The handling of the ten scenarios in section 3.
+- `speederctl` supports the new features.
 
 ## 10. Later Extensions
 
