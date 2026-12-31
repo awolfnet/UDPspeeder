@@ -24,6 +24,8 @@ static void print_help() {
     printf("\n");
     printf("usage:\n");
     printf("    run as client: ./this_program -c -l local_listen_ip:local_port -r server_ip:server_port  [options]\n");
+    printf("    run as client: ./this_program -c -l local_listen_ip:local_port --server-address ip [--server-address ip ...]\n");
+    printf("                   --server-port port|from-to [--server-port port|from-to ...]  [options]\n");
     printf("    run as server: ./this_program -s -l server_listen_ip:server_port -r remote_ip:remote_port  [options]\n");
     printf("    run as server: ./this_program -s --listen-address ip [--listen-address ip ...] --listen-port port|from-to\n");
     printf("                   [--listen-port port|from-to ...] -r remote_ip:remote_port  [options]\n");
@@ -42,6 +44,18 @@ static void print_help() {
     printf("                                          the server listens on every address x port combination (max %d);\n", max_listen_addr_num);
     printf("                                          when both options are given, -l is optional and ignored.\n");
 
+    printf("    --server-address      <ip>            client only. IPv4/IPv6 address of the server, no port, no brackets.\n");
+    printf("                                          can be given multiple times. must be used with --server-port.\n");
+    printf("    --server-port         <port|from-to>  client only. UDP port or inclusive range (e.g. 5000-5099) of the server.\n");
+    printf("                                          can be given multiple times. must be used with --server-address.\n");
+    printf("                                          connections go to random address x port combinations;\n");
+    printf("                                          when both options are given, -r is optional and ignored.\n");
+    printf("    --connections         <number>        client only. number of parallel connections to the server, 1-%d, default: 1.\n", max_slot_num);
+    printf("                                          the packets of each fec group are spread over all of them.\n");
+    printf("    --conn-lifetime       <min>[-<max>]   client only. replace each connection after a random time in this range,\n");
+    printf("                                          unit: s, at least 5, e.g. 30-60. the new one has a new source port and a new\n");
+    printf("                                          destination. default: no limit, connections are replaced only if they fail.\n");
+
     printf("advanced options:\n");
     printf("    --mode                <number>        fec-mode,available values: 0,1; mode 0(default) costs less bandwidth,no mtu problem.\n");
     printf("                                          mode 1 usually introduces less latency, but you have to care about mtu.\n");
@@ -55,16 +69,14 @@ static void print_help() {
     printf("    -f,--fec              x1:y1,x2:y2,..  similar to -f/--fec above,fine-grained fec parameters,may help save bandwidth.\n");
     printf("                                          example: \"-f 1:3,2:4,10:6,20:10\". check repo for details\n");
     printf("    --random-drop         <number>        simulate packet loss, unit: 0.01%%. default value: 0.\n");
-    printf("    --disable-obscure     <number>        disable obscure, to save a bit bandwidth and cpu\n");
-    printf("    --disable-checksum    <number>        disable checksum to save a bit bandwidth and cpu\n");
     // printf("    --disable-xor         <number>        disable xor\n");
 
     printf("developer options:\n");
     printf("    --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you\n");
     printf("                                          can change fec encode parameters dynamically, check readme.md in repository for\n");
     printf("                                          supported commands.\n");
-    printf("    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show status,\n");
-    printf("                                          and list and disconnect clients at runtime. The socket is created with mode 0600.\n");
+    printf("    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show the status\n");
+    printf("                                          of a client or server, and list and disconnect clients at runtime. The socket is created with mode 0600.\n");
     printf("    -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax\n");
     printf("    -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax\n");
     printf("    -q,--queue-len        <number>        fec queue len, only for mode 0, fec will be performed immediately after queue is full.\n");

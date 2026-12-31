@@ -19,7 +19,7 @@ struct listen_sock_t {
     int fd;
     address_t addr;  // bound address, read once at startup
     ev_io watcher;
-    listen_stat_t stat;  // counters for speederctl status; clients point here through conn_info_t::listen_stat
+    listen_stat_t stat;  // counters for speederctl status; clients point here through conn_info_t::listen_stat and server_slot_t::listen_stat
 };
 // sized once before any watcher is started, never resized afterwards, so watcher and stat addresses stay valid
 static std::vector<listen_sock_t> listen_socks;
@@ -84,9 +84,6 @@ void data_from_remote_or_fec_timeout_or_conn_timer(conn_info_t &conn_info, fd64_
 
     // conn_info_t &conn_info=conn_manager.find(ip_port);
     address_t &addr = conn_info.addr;
-    assert(conn_manager.exist(addr));
-
-    int &local_listen_fd = conn_info.local_listen_fd;
 
     int out_n = -2;
     char **out_arr;
@@ -94,10 +91,10 @@ void data_from_remote_or_fec_timeout_or_conn_timer(conn_info_t &conn_info, fd64_
     my_time_t *out_delay;
 
     dest_t dest;
-    dest.inner.fd_addr.fd = local_listen_fd;
-    dest.inner.fd_addr.addr = addr;
-    dest.type = type_fd_addr;
+    dest.type = type_slot;
     dest.cook = 1;
+    dest.session_id = conn_info.session_id;
+    dest.pkt_type = pkt_s2c_data;
 
     if (mode == is_fec_timeout) {
         assert(fd64 == 0);
@@ -169,8 +166,61 @@ void data_from_remote_or_fec_timeout_or_conn_timer(conn_info_t &conn_info, fd64_
     }
 
     mylog(log_trace, "out_n=%d\n", out_n);
+    if (out_n <= 0) return;
+    // one packet per connection in turn
+    unsigned char slots[max_slot_num];
+    int slot_n = conn_info.get_send_slots(slots);
+    if (slot_n == 0) return;
     for (int i = 0; i < out_n; i++) {
+        dest.slot = slots[conn_info.send_turn++ % slot_n];
         delay_send(out_delay[i], dest, out_arr[i], out_len[i]);
+    }
+}
+
+static void send_probe_reply(listen_sock_t *ls, address_t &addr, const session_header_t &probe, char *payload, int len) {
+    dest_t dest;
+    dest.type = type_fd_addr;
+    dest.inner.fd_addr.fd = ls->fd;
+    dest.inner.fd_addr.addr = addr;
+    dest.cook = 1;
+    dest.session_id = probe.session_id;
+    dest.pkt_type = pkt_s2c_probe_reply;
+    dest.slot = probe.slot;
+    delay_send(0, dest, payload, len);
+}
+
+// a data or keepalive packet with the highest number so far decides where the slot is now
+static void update_slot(conn_info_t &conn_info, listen_sock_t *ls, address_t &addr, const session_header_t &h) {
+    server_slot_t &s = conn_info.slots[h.slot];
+    u64_t now = get_current_time();
+    bool same = s.known && s.listen_fd == ls->fd && s.addr == addr;
+    if (!same && (!s.known || h.number > s.highest_number)) {
+        if (s.known) {
+            conn_info.addr_changes++;
+            if (log_level >= log_debug) {
+                char from[max_addr_len], to[max_addr_len];  // get_str() uses one static buffer
+                s.addr.to_str(from);
+                addr.to_str(to);
+                mylog(log_debug, "client %016llx slot %d moved from %s to %s on %s\n", h.session_id, (int)h.slot, from, to, ls->addr.get_str());
+            }
+        }
+        s.known = 1;
+        s.addr = addr;
+        s.listen_fd = ls->fd;
+        s.listen_addr = ls->addr;
+        s.listen_stat = &ls->stat;
+        s.addr_since = now;
+        same = true;
+    }
+    if (h.number > s.highest_number) s.highest_number = h.number;
+    if (same) s.last_recv_time = now;
+
+    if (h.number >= conn_info.highest_number) {
+        conn_info.highest_number = h.number;
+        conn_info.addr = s.addr;
+        conn_info.local_listen_fd = s.listen_fd;
+        conn_info.local_listen_addr = s.listen_addr;
+        conn_info.listen_stat = s.listen_stat;
     }
 }
 
@@ -214,20 +264,32 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         return;
     }
 
-    if (!conn_manager.exist(addr)) {
+    session_header_t header;
+    if (get_session_header(data, data_len, header) != 0 ||
+        (header.type != pkt_c2s_data && header.type != pkt_c2s_keepalive && header.type != pkt_c2s_probe)) {
+        mylog(log_debug, "invalid session header\n");
+        ls->stat.drop_invalid++;
+        return;
+    }
+    char *payload = data + session_header_len;
+    data_len -= session_header_len;
+
+    conn_info_t *conn_info_p = conn_manager.find(header.session_id);
+    if (conn_info_p == 0) {
+        if (header.type != pkt_c2s_data) {  // only data creates a client
+            ls->stat.drop_unknown_session++;
+            return;
+        }
         if (conn_manager.mp.size() >= max_conn_num) {
             mylog(log_warn, "new connection %s ignored bc max_conn_num exceed\n", addr.get_str());
             ls->stat.drop_conn_limit++;
             return;
         }
 
-        // conn_manager.insert(addr);
-        conn_info_t &conn_info = conn_manager.find_insert(addr);
+        conn_info_t &conn_info = conn_manager.insert(header.session_id);
+        conn_info_p = &conn_info;
         conn_info.addr = addr;
         conn_info.loop = ev_default_loop(0);
-        conn_info.local_listen_fd = local_listen_fd;
-        conn_info.local_listen_addr = ls->addr;
-        conn_info.listen_stat = &ls->stat;
         conn_info.first_seen_time = get_current_time();
 
         // u64_t fec_fd64=conn_info.fec_encode_manager.get_timer_fd64();
@@ -254,28 +316,38 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
         conn_info.fec_encode_manager.set_data(&conn_info);
         conn_info.fec_encode_manager.set_loop_and_cb(loop, fec_encode_cb);
 
-        mylog(log_info, "new connection from %s\n", addr.get_str());
+        mylog(log_info, "new connection from %s, session id %016llx\n", addr.get_str(), header.session_id);
     }
-    conn_info_t &conn_info = conn_manager.find_insert(addr);
+    conn_info_t &conn_info = *conn_info_p;
 
-    if (conn_info.local_listen_fd != local_listen_fd) {
-        // the client now sends to another listen address: reply from that one from now on
-        char old_listen[max_addr_len], new_listen[max_addr_len];  // get_str() uses one static buffer
-        conn_info.local_listen_addr.to_str(old_listen);
-        ls->addr.to_str(new_listen);
-        mylog(log_debug, "client %s moved from listen %s to %s\n", addr.get_str(), old_listen, new_listen);
-        conn_info.local_listen_fd = local_listen_fd;
-        conn_info.local_listen_addr = ls->addr;
-        conn_info.listen_stat = &ls->stat;
+    if (!conn_info.replay_window.accept(header.number)) {
+        mylog(log_debug, "packet number %llu of client %016llx repeated or too old\n", header.number, header.session_id);
+        ls->stat.drop_replay++;
+        return;
     }
 
+    if (header.type == pkt_c2s_probe) {
+        // may come from a connection that is only being tested, so it does not change where the slot is
+        server_slot_t &slot = conn_info.slots[header.slot];
+        if (slot.known && slot.listen_fd == ls->fd && slot.addr == addr) {
+            slot.last_recv_time = conn_info.last_recv_time = get_current_time();
+        }
+        if (data_len == probe_len) send_probe_reply(ls, addr, header, payload, data_len);
+        return;
+    }
+
+    update_slot(conn_info, ls, addr, header);
     conn_info.update_active_time();
     conn_info.last_recv_time = get_current_time();  // only packets from the client count here
+    if (header.type == pkt_c2s_keepalive) return;
+
+    conn_info.slots[header.slot].rx_pkt++;
+    conn_info.slots[header.slot].rx_byte += data_len;
     int out_n;
     char **out_arr;
     int *out_len;
     my_time_t *out_delay;
-    from_fec_to_normal(conn_info, data, data_len, out_n, out_arr, out_len, out_delay);
+    from_fec_to_normal(conn_info, payload, data_len, out_n, out_arr, out_len, out_delay, &ls->stat);
 
     mylog(log_trace, "out_n= %d\n", out_n);
     for (int i = 0; i < out_n; i++) {
@@ -307,7 +379,6 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
             // ret = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, new_udp_fd, &ev);
 
             conn_info.conv_manager.s.insert_conv(conv, fd64);
-            fd_manager.get_info(fd64).addr = addr;
 
             ev_io &io_watcher = fd_manager.get_info(fd64).io_watcher;
             io_watcher.u64 = fd64;

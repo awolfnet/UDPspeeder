@@ -126,6 +126,8 @@ repository: https://github.com/wangyu-/UDPspeeder
 
 usage:
     run as client: ./this_program -c -l local_listen_ip:local_port -r server_ip:server_port  [options]
+    run as client: ./this_program -c -l local_listen_ip:local_port --server-address ip [--server-address ip ...]
+                   --server-port port|from-to [--server-port port|from-to ...]  [options]
     run as server: ./this_program -s -l server_listen_ip:server_port -r remote_ip:remote_port  [options]
 
 common options, must be same on both sides:
@@ -134,6 +136,17 @@ main options:
     -f,--fec              x:y             forward error correction, send y redundant packets for every x packets
     --timeout             <number>        how long could a packet be held in queue before doing fec, unit: ms, default: 8ms
     --report              <number>        turn on send/recv report, and set a period for reporting, unit: s
+    --server-address      <ip>            client only. IPv4/IPv6 address of the server, no port, no brackets.
+                                          can be given multiple times. must be used with --server-port.
+    --server-port         <port|from-to>  client only. UDP port or inclusive range (e.g. 5000-5099) of the server.
+                                          can be given multiple times. must be used with --server-address.
+                                          connections go to random address x port combinations;
+                                          when both options are given, -r is optional and ignored.
+    --connections         <number>        client only. number of parallel connections to the server, 1-16, default: 1.
+                                          the packets of each fec group are spread over all of them.
+    --conn-lifetime       <min>[-<max>]   client only. replace each connection after a random time in this range,
+                                          unit: s, at least 5, e.g. 30-60. the new one has a new source port and a new
+                                          destination. default: no limit, connections are replaced only if they fail.
 advanced options:
     --mode                <number>        fec-mode,available values: 0,1; mode 0(default) costs less bandwidth,no mtu problem.
                                           mode 1 usually introduces less latency, but you have to care about mtu.
@@ -149,13 +162,13 @@ advanced options:
     -f,--fec              x1:y1,x2:y2,..  similar to -f/--fec above,fine-grained fec parameters,may help save bandwidth.
                                           example: "-f 1:3,2:4,10:6,20:10". check repo for details
     --random-drop         <number>        simulate packet loss, unit: 0.01%. default value: 0.
-    --disable-obscure     <number>        disable obscure, to save a bit bandwidth and cpu.
 developer options:
     --fifo                <string>        use a fifo(named pipe) for sending commands to the running program, so that you
                                           can change fec encode parameters dynamically, check readme.md in repository for
                                           supported commands.
-    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show status,
-                                          and list and disconnect clients at runtime. The socket is created with mode 0600.
+    --mgmt-sock           <path>          open a management socket (Linux only) for speederctl, to show the status
+                                          of a client or server, and list and disconnect clients at runtime.
+                                          The socket is created with mode 0600.
     -j ,--jitter          jmin:jmax       similar to -j above, but create jitter randomly between jmin and jmax
     -i,--interval         imin:imax       similar to -i above, but scatter randomly between imin and imax
     --decode-buf          <number>        size of buffer of fec decoder,u nit: packet, default: 2000
@@ -171,6 +184,27 @@ log and help options:
     -h,--help                             print this help message
 
 ```
+#### Port hopping and parallel connections
+The client can use several UDP connections at the same time, and replace each one after a random time by a new one with another source port and another server port:
+```bash
+# server: listens on 100 ports. the firewall must allow all of them
+./speederv2 -s --listen-address 203.0.113.5 --listen-port 5000-5099 -r 127.0.0.1:7777 -f20:10 -k "passwd"
+
+# client: 4 connections, each replaced after 30-60 seconds
+./speederv2 -c -l 127.0.0.1:3333 --server-address 203.0.113.5 --server-port 5000-5099 \
+            --connections 4 --conn-lifetime 30-60 -f20:10 -k "passwd"
+```
+- The packets of every FEC group are spread evenly over all connections, in both directions. This avoids limits per connection, and a burst of loss on one connection hits only a few packets of each group.
+- A new connection is tested before it replaces an old one, so replacing loses no packets, and blocked ports are skipped. The service behind the server always sees the same source port. WireGuard does not notice a replacement.
+- A connection that gets no answer for about 10 seconds is replaced as well. This works without any of these options, also with `-r`.
+- Recommended: 4 connections, `--conn-lifetime 30-60` and `--mode 0`. FEC can cover the failure of one of N connections if y is at least (x+y)/N, rounded up. For `-f20:10` that means at least 3 connections. The client logs a warning if the settings do not cover it.
+- It does not help against limits per IP address, or if one link drops packets of all connections at the same time.
+
+##### Upgrading
+Every packet now has an 18-byte header with a random client ID, so that the server recognizes a client on any port. **Client and server must be upgraded together**; old and new versions cannot talk to each other. Existing command lines keep working, except that `--disable-obscure` and `--disable-checksum` were removed. If you use `--mode 1` on a path with an MTU of 1500, set the MTU of a WireGuard interface inside the tunnel to at most 1371 (IPv4).
+
+The XOR of `-k` only hides the protocol. It is not encryption: someone who captures traffic can compute the key, link the connections of a client, and interrupt the tunnel. Use it with an encrypted protocol such as WireGuard inside.
+
 #### `--fifo` option
 Use a fifo(named pipe) for sending commands to the running program. For example `--fifo fifo.file`, you can use following commands to change parameters dynamically:
 ```
@@ -182,31 +216,32 @@ echo mode 0 > fifo.file
 ```
 
 #### Client management: `--mgmt-sock` and `speederctl`
-On a Linux server, `--mgmt-sock <path>` opens a local management socket. The `speederctl` tool, built together with `speederv2`, uses it to show the server status and connected clients, and to disconnect clients at runtime:
+On Linux, `--mgmt-sock <path>` opens a local management socket. The `speederctl` tool, built together with `speederv2`, uses it to show the status of a server or client and the connected clients, and to disconnect clients at runtime:
 ```
 ./speederv2 -s -l0.0.0.0:4096 -r127.0.0.1:7777 -k "passwd" --mgmt-sock /run/speederv2.sock
 
 ./speederctl -S /run/speederv2.sock ping                         # check that the socket is reachable
 ./speederctl -S /run/speederv2.sock status                       # version, uptime, traffic per listen address
 ./speederctl -S /run/speederv2.sock client list                  # list all clients
-./speederctl -S /run/speederv2.sock client show 203.0.113.7:51820
-./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820
+./speederctl -S /run/speederv2.sock client show 9f3c0a1be27d5846     # one client and its connections, by ID
+./speederctl -S /run/speederv2.sock client kill 203.0.113.7:51820    # or by a current address
 ./speederctl -S /run/speederv2.sock --json client list           # JSON for scripts and monitoring
 ./speederctl --version                                           # version of speederctl itself
 ```
 Example of `client list`:
 ```
-ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES
-203.0.113.7:51820  0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M
-192.0.2.44:60001   0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G
+ADDRESS            LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX BYTES  TX PKT   TX BYTES  ID                CONNS
+203.0.113.7:51820  0.0.0.0:4096  2h13m       0.2s       1         1203345  1.1G      1180022  980M      9f3c0a1be27d5846  4/4
+192.0.2.44:60001   0.0.0.0:4096  1d03h       37m12s     1         3402117  2.9G      3519004  3.4G      51d2e07c3b98a6f4  0/1
 2 clients (max 200)
 ```
-- Clients are identified by their address exactly as printed here and in the `new connection from ...` log line, including `[...]` for IPv6.
+- `ID` identifies a client until it restarts. `client show` and `client kill` accept it, or the current address of any of the client's connections exactly as printed, including `[...]` for IPv6. `ADDRESS` is the address of the latest packet and changes when connections are replaced.
+- `CONNS` is the number of connections in use and known. `client show` has a row for each; `stale` means that nothing was received on it for 15 seconds.
 - `LAST RECV` is the time since the last packet *from the client*. Traffic from the `-r` target does not count. A client that has gone away keeps a session open as long as the target keeps sending to it, so the idle timeouts never remove it; a large `LAST RECV` shows such a dead connection.
 - RX and TX are seen from the server: RX is received from the client, TX is sent to it. They count original packets; `client show` and the JSON output also show the FEC packets on the wire.
-- `client kill` frees the client's FEC state, sessions and sockets at once. It is meant for cleaning up dead connections: the address is not blocked, and if the client keeps sending it is accepted again as a new client.
+- `client kill` frees the client's FEC state, sessions and sockets at once. It is meant for cleaning up dead connections: the client is not blocked, and if it keeps sending it is accepted again, with the same ID.
 - The socket is created with mode 0600, so only the user running `speederv2` can use it. It is removed on exit; a stale socket left by a crash is replaced at the next start.
-- Only Linux is supported. Only `ping` works on a client (`-c`) instance; `status` and `client` commands are server only.
+- Only Linux is supported. `client` commands are server only.
 - `speederctl` exit status: 0 success, 1 the server rejected the command, 2 cannot connect, 3 usage error or timeout. See `speederctl -h`.
 
 Example of `status`:
@@ -226,10 +261,30 @@ ctl version a522d4d6f1
 ```
 - One row per listen address (IP:port), in startup order. The counters start when the server starts and are kept after clients are removed, unlike those of `client list`.
 - `version` is the git commit of the server, `ctl version` the one of `speederctl`; they may differ.
-- `DROP`: packets dropped on receive: larger than the maximum packet size, failing the key/checksum check (wrong `-k`, garbage), or from a new client when the client limit is reached.
+- `DROP`: packets dropped on receive: larger than the maximum packet size, failing the key/checksum check (wrong `-k`, garbage), from a new client when the client limit is reached, received a second time, or of an unknown session.
 - `FEC LATE`: redundant packets that arrived after their FEC group was already decoded. This is normal with FEC and grows with the redundancy.
 - `FEC DROP`: other packets the FEC decoder discarded: replays inside the anti-replay window, duplicates, malformed FEC headers, and packets of groups that could not be decoded or were incomplete. A growing value points to a problem, for example more loss than the redundancy covers.
 - `--json status` gives every reason separately, under `drop` and `fec_drop`, and raw numbers for scripts.
+
+On a client, `status` shows its connections:
+```
+version   1a2b3c4d5e
+started   2026-12-31 09:14:02 +0800
+uptime    2h13m
+id        9f3c0a1be27d5846
+pool      3 connections, lifetime 30-60s
+replaced  214 (time 211, failed 3)
+avoided   198.51.100.5:5003 (4m12s left)
+
+SLOT  STATE     SOURCE PORT  DESTINATION        AGE  LIFETIME  LEFT  REPLACED  LAST RECV  TX FEC PKT  TX FEC BYTES  RX FEC PKT  RX FEC BYTES
+0     in use    41822        198.51.100.5:5012  12s  43s       31s   time      0.1s       3024        3.7M          2986        3.7M
+1     in use    53907        198.51.100.5:5077  40s  48s       8.0s  failed    0.1s       10071       12M           9957        12M
+2     in use    60114        198.51.100.5:5021  4s   53s       49s   time      0.1s       1002        1.2M          991         1.2M
+2     draining  38250        198.51.100.5:5064  51s  47s       -     time      3.8s       12820       16M           12702       16M
+```
+- `AGE` is the time since the connection was opened, `LIFETIME` the random lifetime it was given, and `LEFT` the time until it is replaced. `-` means no limit. An idle tunnel replaces nothing, so `LEFT` can stay at 0.
+- `REPLACED` is why the previous connection of the slot ended: `time` or `failed`. `draining` is an old connection that still receives for 10 seconds.
+- `avoided` lists server addresses that did not answer. They are tried again after 5 minutes.
 
 
 # wiki

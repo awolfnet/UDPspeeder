@@ -14,7 +14,6 @@ int mtu_warn = 1350;
 
 int disable_mtu_warn = 1;
 int disable_fec = 0;
-int disable_checksum = 0;
 
 int debug_force_flush_fec = 0;
 
@@ -30,6 +29,9 @@ address_t local_addr, remote_addr;
 
 std::vector<address_t> listen_addr_list;
 int listen_addr_from_options = 0;
+std::vector<address_t> server_addr_list;
+int pool_size = 1;
+int conn_lifetime_min = 0, conn_lifetime_max = 0;
 address_t *out_addr = 0;
 char *out_interface = 0;
 // u32_t local_ip_uint32,remote_ip_uint32=0;
@@ -86,6 +88,7 @@ static inline void stat_add_output(inner_stat_t &a, inner_stat_t *b, int len) {
 
 int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay) {
     static my_time_t out_delay_buf[max_fec_packet_num + 100] = {0};
+    // FEC packets sent are counted per listen address in conn_info_t::get_send_fd(), where the connection is known
     // static int out_len_buf[max_fec_packet_num+100]={0};
     // static int counter=0;
     out_delay = out_delay_buf;
@@ -99,7 +102,7 @@ int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, 
         }
         // assert(data!=0);
         stat_add_input(inner_stat, listen_stat, len);
-        stat_add_output(inner_stat, listen_stat, len);
+        stat_add_output(inner_stat, 0, len);
 
         out_n = 1;
         static char *data_static;
@@ -159,7 +162,7 @@ int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, 
             log_bare(log_trace, "seq= %u ", read_u32(out_arr[0]));
         }
         for (int i = 0; i < out_n; i++) {
-            stat_add_output(inner_stat, listen_stat, out_len[i]);
+            stat_add_output(inner_stat, 0, out_len[i]);
 
             log_bare(log_trace, "%d ", out_len[i]);
         }
@@ -177,11 +180,11 @@ int from_normal_to_fec(conn_info_t &conn_info, char *data, int len, int &out_n, 
     // delay_send(1000*1000,dest,data,len);
     return 0;
 }
-int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay) {
+int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, char **&out_arr, int *&out_len, my_time_t *&out_delay, listen_stat_t *ls) {
     static my_time_t out_delay_buf[max_blob_packet_num + 100] = {0};
     out_delay = out_delay_buf;
     inner_stat_t &inner_stat = conn_info.stat.fec_to_normal;
-    inner_stat_t *listen_stat = conn_info.listen_stat ? &conn_info.listen_stat->fec_to_normal : 0;
+    inner_stat_t *listen_stat = ls ? &ls->fec_to_normal : 0;
     if (disable_fec) {
         assert(data != 0);
         stat_add_input(inner_stat, listen_stat, len);
@@ -204,7 +207,7 @@ int from_fec_to_normal(conn_info_t &conn_info, char *data, int len, int &out_n, 
             stat_add_input(inner_stat, listen_stat, len);
         }
 
-        conn_info.fec_decode_manager.input(data, len, conn_info.listen_stat ? &conn_info.listen_stat->fec_drop : 0);
+        conn_info.fec_decode_manager.input(data, len, ls ? &ls->fec_drop : 0);
 
         // int n;char ** s_arr;int* len_arr;
         conn_info.fec_decode_manager.output(out_n, out_arr, out_len);
@@ -662,6 +665,54 @@ int unit_test() {
         printf("fec_drop_stat_t tests passed\n");
     }
 
+    // session header and the replay window
+    {
+        char buf[buf_len];
+        for (int len = 0; len < 100; len += 33) {
+            for (int i = 0; i < len; i++) buf[i] = (char)(i * 7);
+            session_header_t h, g;
+            h.type = pkt_s2c_data;
+            h.slot = max_slot_num - 1;
+            h.session_id = 0xfedcba9876543210ull;
+            h.number = max_packet_number - 1;
+            int n = len;
+            put_session_header(buf, n, h);
+            assert(n == len + session_header_len);
+            do_cook(buf, n);
+            assert(de_cook(buf, n) == 0 && n == len + session_header_len);
+            assert(get_session_header(buf, n, g) == 0);
+            assert(g.type == h.type && g.slot == h.slot && g.session_id == h.session_id && g.number == h.number);
+            for (int i = 0; i < len; i++) assert(buf[session_header_len + i] == (char)(i * 7));
+            assert(get_session_header(buf, session_header_len - 1, g) == -1);
+            buf[1] = max_slot_num;
+            assert(get_session_header(buf, n, g) == -1);
+            buf[1] = 0;
+            write_u64(buf + 10, max_packet_number);
+            assert(get_session_header(buf, n, g) == -1);
+        }
+
+        replay_window_t w;
+        assert(w.accept(5) && !w.accept(5) && w.accept(3) && w.accept(0) && !w.accept(3));
+        assert(w.accept(5 + replay_window_size - 1) && w.accept(6) && !w.accept(5));  // 5 is just inside, 6 is new
+        assert(w.accept(6 + replay_window_size - 1) && !w.accept(5) && !w.accept(6) && w.accept(7));
+        assert(w.accept(1000000) && !w.accept(1000000 - replay_window_size) && w.accept(1000000 - replay_window_size + 1));
+
+        // compared with a simple model
+        replay_window_t r;
+        unordered_set<u64_t> seen;
+        u64_t top = 0;
+        for (int i = 0; i < 200000; i++) {
+            u64_t n = top + random_between(0, 40);
+            if (random_between(0, 2) != 0) n -= min(n, (u64_t)random_between(0, replay_window_size + 100));
+            if (random_between(0, 20000) == 0) n = top + random_between(replay_window_size - 5, replay_window_size + 5);
+            int expect = (i == 0 || n > top || (top - n < replay_window_size && seen.find(n) == seen.end()));
+            assert(r.accept(n) == expect);
+            seen.insert(n);
+            top = max(top, n);
+        }
+        printf("session tests passed\n");
+    }
+
     // every fifo command has to bump the version, otherwise existing connections ignore the change
     {
         const char *cmds[] = {"mtu 1200", "queue-len 100", "timeout 5"};
@@ -679,8 +730,8 @@ int unit_test() {
     return 0;
 }
 
-// --listen-address: one IPv4 or IPv6 address, no port, no brackets. Exits on error.
-static void parse_listen_address(const char *str, std::vector<address_t> &ips) {
+// --listen-address, --server-address: one IPv4 or IPv6 address, no port, no brackets. Exits on error.
+static void parse_ip_option(const char *option, const char *str, std::vector<address_t> &ips) {
     unsigned char bin[sizeof(struct in6_addr)];
     int family;
     if (inet_pton(AF_INET, str, bin) == 1) {
@@ -688,7 +739,7 @@ static void parse_listen_address(const char *str, std::vector<address_t> &ips) {
     } else if (inet_pton(AF_INET6, str, bin) == 1) {
         family = AF_INET6;
     } else {
-        mylog(log_fatal, "invalid --listen-address %s: expected an IPv4 or IPv6 address without port or brackets\n", str);
+        mylog(log_fatal, "invalid --%s %s: expected an IPv4 or IPv6 address without port or brackets\n", option, str);
         myexit(-1);
         return;
     }
@@ -696,7 +747,7 @@ static void parse_listen_address(const char *str, std::vector<address_t> &ips) {
     ip.from_ip_port_new(family, bin, 0);
     for (size_t i = 0; i < ips.size(); i++) {
         if (memcmp(&ips[i].inner, &ip.inner, sizeof(ip.inner)) == 0) {
-            mylog(log_fatal, "duplicate --listen-address %s\n", str);
+            mylog(log_fatal, "duplicate --%s %s\n", option, str);
             myexit(-1);
         }
     }
@@ -714,8 +765,35 @@ static int parse_port_number(const char *str, int &port) {
     return 0;
 }
 
-// --listen-port: N or N-M. Exits on error.
-static void parse_listen_port(const char *str, std::vector<int> &ports, std::vector<char> &port_used) {
+// one decimal number from min to max, the whole string. returns 0 on success.
+static int parse_number(const char *str, int min, int max, int &value) {
+    if (str[0] < '0' || str[0] > '9') return -1;
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(str, &end, 10);
+    if (errno != 0 || *end != 0 || v < (unsigned long)min || v > (unsigned long)max) return -1;
+    value = (int)v;
+    return 0;
+}
+
+// --conn-lifetime: N or N-M, in seconds. Exits on error.
+static void parse_conn_lifetime(const char *str) {
+    const int min = 5, max = 7 * 24 * 3600;
+    std::string from = str, to = str;
+    const char *dash = strchr(str, '-');
+    if (dash != NULL) {
+        from = std::string(str, dash - str);
+        to = dash + 1;
+    }
+    if (parse_number(from.c_str(), min, max, conn_lifetime_min) != 0 || parse_number(to.c_str(), min, max, conn_lifetime_max) != 0 ||
+        conn_lifetime_min > conn_lifetime_max) {
+        mylog(log_fatal, "invalid --conn-lifetime %s: expected seconds or a range like 30-60, from %d to %d\n", str, min, max);
+        myexit(-1);
+    }
+}
+
+// --listen-port, --server-port: N or N-M. Exits on error.
+static void parse_port_option(const char *option, const char *str, std::vector<int> &ports, std::vector<char> &port_used) {
     char buf[32];
     int from, to;
     const char *dash = strchr(str, '-');
@@ -733,12 +811,12 @@ static void parse_listen_port(const char *str, std::vector<int> &ports, std::vec
         }
     }
     if (!ok) {
-        mylog(log_fatal, "invalid --listen-port %s: expected a port or a range like 5000-5007, ports 1-65535\n", str);
+        mylog(log_fatal, "invalid --%s %s: expected a port or a range like 5000-5007, ports 1-65535\n", option, str);
         myexit(-1);
     }
     for (int p = from; p <= to; p++) {
         if (port_used[p]) {
-            mylog(log_fatal, "duplicate --listen-port %d\n", p);
+            mylog(log_fatal, "duplicate --%s %d\n", option, p);
             myexit(-1);
         }
         port_used[p] = 1;
@@ -797,6 +875,10 @@ void process_arg(int argc, char *argv[]) {
             {"mgmt-sock", required_argument, 0, 1},
             {"listen-address", required_argument, 0, 1},
             {"listen-port", required_argument, 0, 1},
+            {"server-address", required_argument, 0, 1},
+            {"server-port", required_argument, 0, 1},
+            {"connections", required_argument, 0, 1},
+            {"conn-lifetime", required_argument, 0, 1},
             //{"sub-net", required_argument, 0, 1},
             {"local-address", required_argument, 0, 1},
             {"remote-address", required_argument, 0, 1},
@@ -849,6 +931,10 @@ void process_arg(int argc, char *argv[]) {
     std::vector<address_t> listen_ips;
     std::vector<int> listen_ports;
     std::vector<char> listen_port_used(65536, 0);
+    int has_server_address = 0, has_server_port = 0, has_pool_option = 0;
+    std::vector<address_t> server_ips;
+    std::vector<int> server_ports;
+    std::vector<char> server_port_used(65536, 0);
     while ((opt = getopt_long(argc, argv, "l:r:hcsk:j:f:p:n:i:q:", long_options, &option_index)) != -1) {
         // string opt_key;
         // opt_key+=opt;
@@ -951,14 +1037,14 @@ void process_arg(int argc, char *argv[]) {
                 } else if (strcmp(long_options[option_index].name, "disable-fec") == 0) {
                     disable_fec = 1;
                 } else if (strcmp(long_options[option_index].name, "disable-obscure") == 0) {
-                    mylog(log_info, "obscure disabled\n");
-                    disable_obscure = 1;
+                    mylog(log_fatal, "--disable-obscure was removed: packets carry a session id that must not appear as constant bytes\n");
+                    myexit(-1);
                 } else if (strcmp(long_options[option_index].name, "disable-xor") == 0) {
                     mylog(log_info, "xor disabled\n");
                     disable_xor = 1;
                 } else if (strcmp(long_options[option_index].name, "disable-checksum") == 0) {
-                    disable_checksum = 1;
-                    mylog(log_warn, "checksum disabled\n");
+                    mylog(log_fatal, "--disable-checksum was removed: a damaged packet could be taken for another client's\n");
+                    myexit(-1);
                 } else if (strcmp(long_options[option_index].name, "fix-latency") == 0) {
                     mylog(log_info, "fix-latency enabled\n");
                     fix_latency = 1;
@@ -1063,10 +1149,25 @@ void process_arg(int argc, char *argv[]) {
 #endif
                 } else if (strcmp(long_options[option_index].name, "listen-address") == 0) {
                     has_listen_address = 1;
-                    parse_listen_address(optarg, listen_ips);
+                    parse_ip_option("listen-address", optarg, listen_ips);
                 } else if (strcmp(long_options[option_index].name, "listen-port") == 0) {
                     has_listen_port = 1;
-                    parse_listen_port(optarg, listen_ports, listen_port_used);
+                    parse_port_option("listen-port", optarg, listen_ports, listen_port_used);
+                } else if (strcmp(long_options[option_index].name, "server-address") == 0) {
+                    has_server_address = 1;
+                    parse_ip_option("server-address", optarg, server_ips);
+                } else if (strcmp(long_options[option_index].name, "server-port") == 0) {
+                    has_server_port = 1;
+                    parse_port_option("server-port", optarg, server_ports, server_port_used);
+                } else if (strcmp(long_options[option_index].name, "connections") == 0) {
+                    has_pool_option = 1;
+                    if (parse_number(optarg, 1, max_slot_num, pool_size) != 0) {
+                        mylog(log_fatal, "invalid --connections %s: expected a number from 1 to %d\n", optarg, max_slot_num);
+                        myexit(-1);
+                    }
+                } else if (strcmp(long_options[option_index].name, "conn-lifetime") == 0) {
+                    has_pool_option = 1;
+                    parse_conn_lifetime(optarg);
                 } else if (strcmp(long_options[option_index].name, "keep-reconnect") == 0) {
                     keep_reconnect = 1;
                     mylog(log_info, "keep_reconnect enabled\n");
@@ -1132,6 +1233,18 @@ void process_arg(int argc, char *argv[]) {
         mylog(log_fatal, "--listen-address and --listen-port must be used together\n");
         myexit(-1);
     }
+    if ((has_server_address || has_server_port || has_pool_option) && program_mode != client_mode) {
+        mylog(log_fatal, "--server-address, --server-port, --connections and --conn-lifetime are only valid with -c\n");
+        myexit(-1);
+    }
+    if (has_server_address != has_server_port) {
+        mylog(log_fatal, "--server-address and --server-port must be used together\n");
+        myexit(-1);
+    }
+    int use_server_options = has_server_address && has_server_port;
+    int r_given = !no_r;
+    if (use_server_options)
+        no_r = 0;  // -r is optional when both options are given
     int use_listen_options = has_listen_address && has_listen_port;
     int l_given = !no_l;
 
@@ -1199,10 +1312,67 @@ void process_arg(int argc, char *argv[]) {
         listen_addr_list.push_back(local_addr);
     }
 
+    if (program_mode == client_mode) {
+        server_addr_list.clear();
+        if (use_server_options) {
+            u64_t n = (u64_t)server_ips.size() * (u64_t)server_ports.size();
+            if (n > (u64_t)max_server_addr_num) {
+                mylog(log_fatal, "too many server addresses: %llu (max %d)\n", (unsigned long long)n, max_server_addr_num);
+                myexit(-1);
+            }
+            if (r_given) {
+                mylog(log_info, "-r %s ignored, using --server-address/--server-port\n", remote_addr.get_str());
+            }
+            for (size_t i = 0; i < server_ips.size(); i++) {
+                if (is_wildcard_ip(server_ips[i])) {
+                    mylog(log_fatal, "--server-address must not be a wildcard address\n");
+                    myexit(-1);
+                }
+                for (size_t j = 0; j < server_ports.size(); j++) {
+                    address_t a = server_ips[i];
+                    a.set_port(server_ports[j]);
+                    server_addr_list.push_back(a);
+                }
+            }
+        } else {
+            server_addr_list.push_back(remote_addr);
+        }
+        if (out_addr) {
+            for (size_t i = 0; i < server_addr_list.size(); i++) {
+                if (server_addr_list[i].get_type() != out_addr->get_type()) {
+                    mylog(log_fatal, "--out-addr and the server address must both be IPv4 or both be IPv6\n");
+                    myexit(-1);
+                }
+            }
+            if (out_addr->get_port() != 0 && (pool_size > 1 || conn_lifetime_max != 0)) {
+                mylog(log_fatal, "--out-addr with a fixed port cannot be used with --connections above 1 or --conn-lifetime, use port 0\n");
+                myexit(-1);
+            }
+        }
+    }
+    if (key_string[0] == 0 || disable_xor) {
+        mylog(log_warn, "no -k given: anyone who sees the packets can read and forge the session id\n");
+    }
+
     int ret = g_fec_par.rs_from_str(rs_par_str);
     if (ret != 0) {
         mylog(log_fatal, "failed to parse [%s]\n", rs_par_str);
         myexit(-1);
+    }
+
+    if (pool_size > 1) {
+        // the packets of a group go to the connections in turn, check that losing one connection can be repaired
+        int x = 0, y = 0;
+        for (int i = 0; i < g_fec_par.rs_cnt && !disable_fec; i++) {
+            x = g_fec_par.rs_par[i].x;
+            y = g_fec_par.rs_par[i].y;
+            if (round_up_div(x + y, pool_size) > y) break;
+            x = 0;
+        }
+        if (disable_fec)
+            mylog(log_warn, "FEC is disabled: if one of the %d connections fails, its packets are lost until it is replaced\n", pool_size);
+        else if (x != 0)
+            mylog(log_warn, "FEC %d:%d cannot repair the loss of one of %d connections, use more redundancy or connections\n", x, y, pool_size);
     }
 
     print_parameter();

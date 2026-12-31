@@ -1,5 +1,7 @@
 # User Story: Runtime Client Management CLI (Server Mode)
 
+Note: clients are now identified by a session ID, and `client show` and `client kill` accept it. See `client-session.md` and `speederctl-connections.md`.
+
 ## 1. User Story
 
 As a network administrator operating a UDPspeeder2 server,

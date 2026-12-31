@@ -110,6 +110,7 @@ const int default_mtu = 1250;
 const u32_t conv_timeout = 180000;
 const int max_conv_num = 10000;
 const int max_conn_num = 200;
+const int max_server_addr_num = 65536;  // limit for --server-address x --server-port
 const int max_listen_addr_num = 1024;  // limit for --listen-address x --listen-port
 
 /*
@@ -182,7 +183,8 @@ enum dest_type { none = 0,
                  type_fd64,
                  type_fd,
                  type_write_fd,
-                 type_fd_addr /*,type_fd*/ };
+                 type_fd_addr /*,type_fd*/,
+                 type_slot /* current connection of a pool slot, resolved when the packet is sent */ };
 
 /*
 struct ip_port_t
@@ -362,10 +364,13 @@ struct dest_t {
     inner_t inner;
     u32_t conv;
     int cook = 0;
+    // session header of the packet, only used if cook is set. see packet.h
+    u64_t session_id = 0;
+    unsigned char pkt_type = 0;
+    unsigned char slot = 0;
 };
 
 struct fd_info_t {
-    address_t addr;
     ev_io io_watcher;
 };
 
@@ -385,7 +390,7 @@ void write_u32(char *, u32_t a);
 u32_t read_u32(char *);
 
 void write_u64(char *, u64_t a);
-u64_t read_uu64(char *);
+u64_t read_u64(char *);
 
 char *my_ntoa(u32_t ip);
 
@@ -394,6 +399,7 @@ void init_random_number_fd();
 u64_t get_fake_random_number_64();
 u32_t get_fake_random_number();
 u32_t get_fake_random_number_nz();
+u64_t get_os_random_number_64();  // from the operating system, for session ids
 u64_t ntoh64(u64_t a);
 u64_t hton64(u64_t a);
 bool larger_than_u16(uint16_t a, uint16_t b);
@@ -431,7 +437,8 @@ int new_connected_socket(int &fd, u32_t ip, int port);
 
 int new_listen_socket2(int &fd, address_t &addr);
 int new_listen_socket3(int &fd, address_t &addr);
-int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *out_interface);
+// exit_on_error: exit the process if bind or the interface option fails, instead of returning -1
+int new_connected_socket2(int &fd, address_t &addr, address_t *bind_addr, char *out_interface, bool exit_on_error = true);
 
 struct not_copy_able_t {
     not_copy_able_t() {

@@ -20,9 +20,7 @@ void server_clear_function(u64_t u64)  // used in conv_manager in server mode.fo
     assert(fd_manager.exist(fd64));
     ev_io &watcher = fd_manager.get_info(fd64).io_watcher;
 
-    address_t &addr = fd_manager.get_info(fd64).addr;            //
-    assert(conn_manager.exist(addr));                            //
-    struct ev_loop *loop = conn_manager.find_insert(addr).loop;  // overkill ? should we just use ev_default_loop(0)?
+    struct ev_loop *loop = ((conn_info_t *)watcher.data)->loop;
 
     ev_io_stop(loop, &watcher);
 
@@ -36,57 +34,52 @@ conn_manager_t::conn_manager_t() {
     clear_it = mp.end();
     last_clear_time = 0;
 }
-int conn_manager_t::exist(address_t addr) {
-    if (mp.find(addr) != mp.end()) {
-        return 1;
-    }
-    return 0;
+conn_info_t *conn_manager_t::find(u64_t session_id) {
+    auto it = mp.find(session_id);
+    return it == mp.end() ? 0 : it->second;
 }
-
-conn_info_t *&conn_manager_t::find_insert_p(address_t addr)  // be aware,the address may change after rehash
-{
-    // u64_t u64=0;
-    // u64=ip;
-    // u64<<=32u;
-    // u64|=port;
-    unordered_map<address_t, conn_info_t *>::iterator it = mp.find(addr);
-    if (it == mp.end()) {
-        mp[addr] = new conn_info_t;
-        // lru.new_key(addr);
-    } else {
-        // lru.update(addr);
-    }
-    return mp[addr];
+conn_info_t &conn_manager_t::insert(u64_t session_id) {
+    assert(mp.find(session_id) == mp.end());
+    conn_info_t *p = new conn_info_t;
+    p->session_id = session_id;
+    mp[session_id] = p;
+    return *p;
 }
-conn_info_t &conn_manager_t::find_insert(address_t addr)  // be aware,the address may change after rehash
-{
-    // u64_t u64=0;
-    // u64=ip;
-    // u64<<=32u;
-    // u64|=port;
-    unordered_map<address_t, conn_info_t *>::iterator it = mp.find(addr);
-    if (it == mp.end()) {
-        mp[addr] = new conn_info_t;
-        // lru.new_key(addr);
-    } else {
-        // lru.update(addr);
-    }
-    return *mp[addr];
-}
-int conn_manager_t::erase(unordered_map<address_t, conn_info_t *>::iterator erase_it) {
+int conn_manager_t::erase(unordered_map<u64_t, conn_info_t *>::iterator erase_it) {
     delete (erase_it->second);
-    mp.erase(erase_it->first);
+    mp.erase(erase_it);
     return 0;
 }
-int conn_manager_t::kill(const address_t &addr) {
-    unordered_map<address_t, conn_info_t *>::iterator it = mp.find(addr);
+int conn_manager_t::kill(u64_t session_id) {
+    auto it = mp.find(session_id);
     if (it == mp.end()) return -1;
     if (clear_it == it) clear_it++;  // keep the iterator of clear_inactive0() valid
-    // erase() deletes conn_info_t before removing the map entry; the destructor closes
-    // the sessions' sockets through server_clear_function(), which needs the entry to exist.
     erase(it);
     return 0;
 }
+
+int conn_info_t::get_send_slots(unsigned char *out) {
+    u64_t now = get_current_time();
+    int n = 0, last = -1;
+    for (int i = 0; i < max_slot_num; i++) {
+        if (!slots[i].known) continue;
+        if (now - slots[i].last_recv_time < slot_fresh_time) out[n++] = i;
+        if (last < 0 || slots[i].last_recv_time > slots[last].last_recv_time) last = i;
+    }
+    if (n == 0 && last >= 0) out[n++] = last;
+    return n;
+}
+int conn_info_t::get_send_fd(int slot, int len, address_t *&to) {
+    server_slot_t &s = slots[slot];
+    if (!s.known) return -1;
+    s.tx_pkt++;
+    s.tx_byte += len;
+    s.listen_stat->normal_to_fec.output_packet_num++;
+    s.listen_stat->normal_to_fec.output_packet_size += len;
+    to = &s.addr;
+    return s.listen_fd;
+}
+
 int conn_manager_t::clear_inactive() {
     if (get_current_time() - last_clear_time > conn_clear_interval) {
         last_clear_time = get_current_time();
@@ -97,8 +90,8 @@ int conn_manager_t::clear_inactive() {
 
 int conn_manager_t::clear_inactive0() {
     // mylog(log_info,"called\n");
-    unordered_map<address_t, conn_info_t *>::iterator it;
-    unordered_map<address_t, conn_info_t *>::iterator old_it;
+    unordered_map<u64_t, conn_info_t *>::iterator it;
+    unordered_map<u64_t, conn_info_t *>::iterator old_it;
 
     if (disable_conn_clear) return 0;
 
@@ -127,7 +120,7 @@ int conn_manager_t::clear_inactive0() {
         } else if (current_time < it->second->last_active_time + server_conn_timeout) {
             it++;
         } else {
-            address_t tmp_addr = it->first;  // avoid making get_str() const;
+            address_t &tmp_addr = it->second->addr;
             mylog(log_info, "{%s} inactive conn cleared \n", tmp_addr.get_str());
             old_it = it;
             it++;

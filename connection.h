@@ -16,6 +16,7 @@ extern int disable_anti_replay;
 #include "delay_manager.h"
 #include "fd_manager.h"
 #include "fec_manager.h"
+#include "packet.h"
 
 extern int report_interval;
 
@@ -193,7 +194,7 @@ struct stat_t {
     void clear(){
         memset(this, 0, sizeof(stat_t));
     }
-    void report_as_client() {
+    int report_as_client() {  // returns 1 if it reported
         if (report_interval != 0 && get_current_time() - last_report_time > u64_t(report_interval) * 1000) {
             last_report_time = get_current_time();
             inner_stat_t &a = normal_to_fec;
@@ -201,7 +202,9 @@ struct stat_t {
             mylog(log_info, "[report]client-->server:(original:%llu pkt;%llu byte) (fec:%llu pkt,%llu byte)  server-->client:(original:%llu pkt;%llu byte) (fec:%llu pkt;%llu byte)\n",
                   a.input_packet_num, a.input_packet_size, a.output_packet_num, a.output_packet_size,
                   b.output_packet_num, b.output_packet_size, b.input_packet_num, b.input_packet_size);
+            return 1;
         }
+        return 0;
     }
     void report_as_server(address_t &addr) {
         if (report_interval != 0 && get_current_time() - last_report_time > u64_t(report_interval) * 1000) {
@@ -223,10 +226,63 @@ struct listen_stat_t {
     u64_t drop_oversize;         // dropped by local_listen_cb, by reason
     u64_t drop_invalid;
     u64_t drop_conn_limit;
+    u64_t drop_replay;           // packet number already received or too old
+    u64_t drop_unknown_session;  // probe or keepalive of a session the server does not know
     fec_drop_stat_t fec_drop;  // discarded by the FEC decoder, by reason
     listen_stat_t() {
         memset(this, 0, sizeof(*this));
     }
+};
+
+// sliding window over the packet numbers of one session. see userstory/client-session.md
+const u32_t replay_window_size = 8192;
+struct replay_window_t {
+    u64_t highest;
+    int used;
+    u64_t bitmap[replay_window_size / 64];
+    replay_window_t() {
+        memset(this, 0, sizeof(*this));
+    }
+    // returns 1 and remembers the number if it is new, 0 if it was already received or is too old
+    int accept(u64_t number) {
+        if (!used) {
+            used = 1;
+            highest = number;
+        } else if (number > highest) {
+            if (number - highest >= replay_window_size) {
+                memset(bitmap, 0, sizeof(bitmap));
+            } else {
+                for (u64_t n = highest + 1; n < number; n++) clear_bit(n);
+            }
+            highest = number;
+        } else {
+            if (highest - number >= replay_window_size) return 0;
+            if (bitmap[number % replay_window_size / 64] >> (number % 64) & 1) return 0;
+        }
+        bitmap[number % replay_window_size / 64] |= (u64_t)1 << (number % 64);
+        return 1;
+    }
+
+   private:
+    void clear_bit(u64_t n) {
+        bitmap[n % replay_window_size / 64] &= ~((u64_t)1 << (n % 64));
+    }
+};
+
+const u64_t slot_fresh_time = 15 * 1000;  // the server sends on slots it heard from within this time
+
+// server only: one connection slot of a client
+struct server_slot_t {
+    int known = 0;
+    address_t addr;         // current source address of the client's connection
+    int listen_fd = -1;     // listen socket its packets arrive on
+    address_t listen_addr;
+    listen_stat_t *listen_stat = 0;
+    u64_t highest_number = 0;  // of data and keepalive packets; a higher one moves the address
+    u64_t addr_since = 0;
+    u64_t last_recv_time = 0;
+    // FEC packets, as in stat_t
+    u64_t rx_pkt = 0, rx_byte = 0, tx_pkt = 0, tx_byte = 0;
 };
 
 struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for client ,there is only one connection,for server there can be thousand of connection since server can
@@ -269,11 +325,20 @@ struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for cl
     address_t local_listen_addr;  // server only: the listen address this client's packets arrive on
     listen_stat_t *listen_stat = 0;  // server only: counters of the current listen socket, set with local_listen_fd
 
-    int remote_fd;       // only used for client
-    fd64_t remote_fd64;  // only used for client
+    // the rest is only used for server
+    u64_t session_id = 0;
+    address_t addr;  // source address of the most recent data or keepalive packet
+    u64_t highest_number = 0;
+    u64_t next_packet_number = 0;
+    u64_t addr_changes = 0;  // over all slots
+    replay_window_t replay_window;
+    server_slot_t slots[max_slot_num];
+    u32_t send_turn = 0;
 
-    // ip_port_t ip_port;
-    address_t addr;  // only used for server
+    // slots to send on now, returns their number. falls back to the slot heard from last
+    int get_send_slots(unsigned char *out);
+    // counts the packet and returns the socket and address to send it to
+    int get_send_fd(int slot, int len, address_t *&to);
 
     conn_info_t() {
         if (program_mode == server_mode) {
@@ -322,18 +387,17 @@ struct conn_manager_t  //manager for connections. for client,we dont need conn_m
 
 struct conn_manager_t  // manager for connections. for client,we dont need conn_manager since there is only one connection.for server we use one conn_manager for all connections
 {
-    unordered_map<address_t, conn_info_t *> mp;  // put it at end so that it de-constructs first
-    unordered_map<address_t, conn_info_t *>::iterator clear_it;
+    unordered_map<u64_t, conn_info_t *> mp;  // key: session id. put it at end so that it de-constructs first
+    unordered_map<u64_t, conn_info_t *>::iterator clear_it;
 
     long long last_clear_time;
 
     conn_manager_t();
-    int exist(address_t addr);
-    conn_info_t *&find_insert_p(address_t addr);  // be aware,the address may change after rehash //not true?
-    conn_info_t &find_insert(address_t addr);     // be aware,the address may change after rehash
+    conn_info_t *find(u64_t session_id);  // null if there is none
+    conn_info_t &insert(u64_t session_id);
 
-    int erase(unordered_map<address_t, conn_info_t *>::iterator erase_it);
-    int kill(const address_t &addr);  // remove a client at once, even if it still has sessions
+    int erase(unordered_map<u64_t, conn_info_t *>::iterator erase_it);
+    int kill(u64_t session_id);  // remove a client at once, even if it still has sessions
     int clear_inactive();
     int clear_inactive0();
 };
