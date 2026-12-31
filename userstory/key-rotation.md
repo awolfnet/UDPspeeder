@@ -35,7 +35,7 @@ connection key = HMAC-SHA256(master key, "udpspeeder-xor" || minute of opening a
 
 It replaces `-k` in the XOR step, in both directions of the connection. The random IV, the CRC32 and the packet size do not change. The key of a running connection never changes. A connection gets a new key by being replaced, which the pool does anyway.
 
-Connections opened in the same minute have the same key, also those of different clients. The observer cannot see this, because every packet has its own random IV.
+Connections opened in the same minute have the same key, also those of different clients. The random IV does not hide this completely, see "Visible patterns" in section 7.
 
 ### 2.2 How the Server Finds the Key
 
@@ -161,7 +161,7 @@ The prototype used a simple hash instead of HMAC and is not part of the reposito
 
 ### Scheme D: Header and Payload with Separate Keys
 
-Recorded on 2026-12-31 at the user's request, next to scheme C. **It is not decided whether D replaces C.** Sections 1–6 describe C. The statements about D come from reasoning and were not checked against the code or with a prototype.
+Recorded on 2026-12-31 at the user's request, next to scheme C. **It is not decided whether D replaces C.** Sections 1–6 describe C. D was checked against the source code and with a throwaway prototype on the same day; the result is at the end of this section.
 
 | Part of the packet | Key |
 |---|---|
@@ -170,13 +170,13 @@ Recorded on 2026-12-31 at the user's request, next to scheme C. **It is not deci
 
 Both parts stay XOR obfuscation, and strict encryption stays with WireGuard. There is no handshake, so the server stays as quiet as with C.
 
-| Compared with C (unverified) | |
+| Compared with C | |
 |---|---|
 | Gains | No trial of keys and no list of minutes. No dependence on clocks, so scenario 8 goes away. In scenarios 5 and 7, the first data packet is recognized, however old the connection is |
-| Costs | One more key and coding step. A few more bytes per packet. The header key never changes. After a server restart, recorded packets of any age can create an unused client entry, not only those of the last 5 minutes |
+| Costs | One more key and coding step. The header key never changes, see "Visible patterns" below. After a server restart, recorded packets of any age can create an unused client entry, not only those of the last 5 minutes |
 | Independent of the scheme | The probing rules in 2.3, and the rule in 2.4: its defect with blocked ports at startup exists without connection keys |
 
-**Proposed byte layout, not decided.** The order of the parts stays as it is today, with the IV at the end of the packet. The header grows by the key number.
+**Proposed byte layout, not decided.** The order of the parts stays as it is today, with the IV at the end of the packet. The key number was meant to be added to the header; see below for a place that costs no bytes.
 
 ```text
 [header, with key number] [data] [CRC32] [IV, 4-32 bytes] [IV length, 1 byte]
@@ -197,7 +197,65 @@ The receiver:
 3. Calculates the connection key from the client ID and the key number, or takes it from a cache.
 4. Decodes data and CRC32 with the IV and the connection key, and checks the CRC32. Until then, the header is not verified and must not change any state.
 
-To settle if D is chosen: this layout, the size of the key number, and how it is chosen.
+### Scheme D: Feasibility
+
+**D is feasible, and needs less than C: no clock, no trials, no list of minutes.** Three changes to the layout above are proposed (marked 1–3 below).
+
+**Fit with the code**
+
+| Finding | Where | Consequence |
+|---|---|---|
+| Any data packet with an unknown client ID creates the client | `local_listen_cb()` in `tunnel_server.cpp` | With D the server can decode every data packet of its clients at any time, so nothing has to be rebuilt after a restart or a long pause. That the server ignores probes of unknown clients does no harm here |
+| The packet number has 8 bytes, but must be below 2^48 | `max_packet_number` in `packet.h` | **(1)** Two bytes are always zero. The key number fits there, and packets do not grow. The client counts its connections; the number starts again after 65536 connections, about 8 days with 4 connections of 30–60 s, which does no harm |
+| Decoding does the whole packet with one key, then reads the header | `de_cook()`, `get_session_header()` | Header first, then the rest. `do_cook()` and `de_cook()` need to know the header |
+| A packet is encoded before its connection is chosen | `my_send()` | Choose the connection first, as for C |
+| Probe replies and control packets name an address or socket | `dest_t` | Add the key number, as C needs the minute |
+| No hash function | - | HMAC-SHA256, as for C |
+
+The server stores the key number per slot for its replies. Keys are cached; a cache miss costs one HMAC.
+
+**Recovery, measured with traffic running**
+
+| Scenario | C | D |
+|---|---|---|
+| 3 Changed source port | No interruption | No interruption |
+| 5 Server restart, old connections, 1 or 4 | 7–9 s | None after the start |
+| 5 The same with a fixed source port | 7 s | None after the start |
+| 7 Long pause, server has forgotten the client | 7–9 s | None |
+| 8 Wrong clock | Down until corrected | Not affected |
+
+D recovers without the rules in 2.3 and 2.4. They are still useful: 2.3 keeps the server quiet, and without 2.4 a client whose first ports are all blocked never recovers, with D as with the present version. If many ports are blocked, 2.4 can need several attempts of about 5 s each.
+
+**Visible patterns.** XOR with an IV that is sent along leaves patterns that can be found without knowing the format. 400000 packets of one client were encoded:
+
+| Pattern | Today | C | D as above | D with (2) and (3) |
+|---|---|---|---|---|
+| Last byte (IV length) of packets with the same content size and total size | Always the same | The same for one minute | Always the same | All 256 values |
+| A client ID byte XOR the IV byte that masks it, packets of one size | Always the same | The same for one minute | Always the same, over all connections of a client | No pattern |
+
+The sample captures of the old version show the first one too: the last byte of all tunnel packets is below 128. With D as above, the header patterns would link the connections of one client for as long as it runs, which is weaker than C. Two changes remove them:
+
+- **(2)** The IV length is also XORed with the last byte of the IV, which has a fixed place.
+- **(3)** The header is not XORed with the fixed header key, but with HMAC-SHA256(header key, IV), which is different for every packet.
+
+(2) costs nothing and is worth having with every scheme. Patterns in the payload remain: WireGuard's own header has constant bytes. With D they last for one connection, with C for one minute.
+
+**Cost on the development machine, 1300 bytes of payload**
+
+| | Encode | Decode |
+|---|---|---|
+| Today | 2.8–3.0 µs | 2.4–2.7 µs |
+| C | 2.3 µs | 2.3 µs |
+| D without (3) | 2.4 µs | 2.9 µs |
+| D with (3), simple HMAC without optimization | 3.8 µs | 4.3 µs |
+
+At 15000 packets per second, (3) takes about 2% of one core per direction here. Slow routers were not measured. Garbage is dropped in about 0.2 µs. 330 of 2 million random packets reached the CRC32 check, and none passed it.
+
+**What D does not solve.** After a server restart, or once the server has forgotten a client, a recorded data packet of any age can create an unused client entry, as today; C limits this to about 5 minutes. The server still sends no answer to it. Packet sizes and timing stay visible, as with every scheme.
+
+**Tests.** The connection pool tests that do not craft packets passed with D, except `blocked_ports`, which also fails at random with the present version. Not tested: WireGuard inside, real networks, routers.
+
+To settle if D is chosen: changes (1) to (3).
 
 ## 8. Decisions
 
