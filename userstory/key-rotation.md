@@ -1,6 +1,6 @@
 # User Story: A Time-Based Key per Connection, with a Quiet Server
 
-Status: design draft for review, not implemented. Builds on `client-session.md` and `connection-pool.md`. Replaces the earlier draft that changed one shared key by time slot.
+Status: design draft for review, not implemented. The handling of the scenarios in section 3 is open. Builds on `client-session.md` and `connection-pool.md`. Replaces the earlier draft that changed one shared key by time slot.
 
 ## 1. User Story
 
@@ -96,26 +96,27 @@ This also fixes a defect in the current version, independent of keys: if all por
 
 A connection with a fixed port in `--out-addr` cannot be replaced and is not checked today. It is now checked like the others. When it has failed, it keeps its socket and takes the key of the current minute.
 
-## 3. Scenarios
+## 3. Open Questions
 
-"Answers" are packets the server sends in addition to data. Times are from the prototype, with traffic running.
+How each scenario is handled is **not decided**. The scenarios will be discussed one by one, and the texts below are proposals. Scenarios 1–4 were named by the user, 5–10 were added. "Answers" are packets the server sends in addition to data. Times are from the prototype, with traffic running.
 
-| # | Scenario | What happens | Answers | Interruption |
-|---|---|---|---|---|
-| 1 | Server just started, no connections | It listens and sends nothing. The first data packet of a client is found by the current minutes, creates the client, and puts its minute in the list | 0 | None |
-| 2 | Client with 4 connections | All are used from the start, normally with the same key. The server finds it at the first trial | 0 while data flows both ways | None |
-| 3a | Roaming: a NAT changes source IP or port | The key is in the list whatever the address is, and the session ID identifies the client. Replies go to the new address with the next packet | 0 | None: 2 of about 2000 packets lost, on a 9 s old connection outside the accepted minutes |
-| 3b | Roaming: the device changes its network | Its old sockets may stop working. All connections fail and are replaced (2.4) | 0–1 per connection | Up to about 12.5 s, as in 2.3 |
-| 4 | Lifetime ends | The new connection gets the key of its minute, is tested, and takes over the slot. The old one receives for 10 more seconds with its own key | 1 | None |
-| 5a | Server restart, connections opened less than 5 minutes ago | Found by the current minutes. With a lifetime of 30–60 s this is always the case | 0 | None after the start |
-| 5b | Server restart, older connections | The server drops their packets silently. The client finds them failed and opens new ones | 0–1 per connection | 7–9 s |
-| 6 | A connection fails, for example a blocked port | Others carry the traffic; it is replaced after a test. With one connection, see 2.4 | 1 | None with 4 connections and enough FEC, else as in 2.3 |
-| 7a | Traffic resumes after less than an hour of silence | The minute is still in the list | 0 | None |
-| 7b | After more than an hour | As 5b, unless the connection is young enough | 0–1 per connection | 7–9 s |
-| 8 | Wrong or jumping clock | Section 4 | 0 | See there |
-| 9 | Scans and garbage | No key fits, dropped as `drop.invalid`. At most 267 trials, about 1.3 µs | 0 | None |
-| 10 | Recorded packets sent again | Known client: dropped as `drop.replay`. Unknown client: a probe is ignored; a data packet no older than about 5 minutes can create an unused client entry, and WireGuard drops the content | 0 | None |
-| 11 | Client restart | New session ID, new connections, key of the current minute. The old entry times out | 0 | None after the start |
+| # | Scenario | Proposed handling | Answers | Interruption | State |
+|---|---|---|---|---|---|
+| 1 | Server just started, no connections | It listens and sends nothing. The first data packet of a client is found by the current minutes, creates the client, and puts its minute in the list | 0 | None | Open |
+| 2 | Client with 4 connections | All are used from the start, normally with the same key. The server finds it at the first trial | 0 while data flows both ways | None | Open |
+| 3 | Roaming: source IP or port changes | The key is in the list whatever the address is, and the session ID identifies the client. Replies go to the new address with the next packet. If the device changes its network and its old sockets stop working, all connections fail and are replaced (2.4) | 0; 0–1 per connection if the sockets stop working | Changed port: 2 of about 2000 packets lost. Dead sockets: up to about 12.5 s as in 2.3, not tested | Open |
+| 4 | Lifetime ends | The new connection gets the key of its minute, is tested, and takes over the slot. The old one receives for 10 more seconds with its own key | 1 | None | Open |
+| 5 | Server restart while clients run | Connections opened less than 5 minutes ago are found by the current minutes. Packets of older ones are dropped silently; the client finds them failed and opens new ones (2.4) | 0; 0–1 per older connection | None after the start; 7–9 s for older connections | **Open, least settled** |
+| 6 | A connection fails, for example a blocked port | Others carry the traffic; it is replaced after a test. With one connection, see 2.4 | 1 | None with 4 connections and enough FEC, else as in 2.3 | Open |
+| 7 | Traffic resumes after a long idle time | Up to an hour, the minute is still in the list. Later as in 5 | 0; 0–1 per connection after more than an hour | None; 7–9 s after more than an hour | **Open, least settled** |
+| 8 | Wrong or jumping clock | Open connections keep their key. New ones need clocks that agree within 5 minutes, see section 4 | 0 | Until the clock is corrected | Open |
+| 9 | Scans, garbage, recorded packets | No key fits: dropped as `drop.invalid`, after at most 267 trials, about 1.3 µs. Recorded packets of a known client: dropped as `drop.replay`. Of an unknown client: a probe is ignored; a data packet no older than about 5 minutes can create an unused client entry, and WireGuard drops the content | 0 | None | Open |
+| 10 | Client restart | New session ID, new connections, key of the current minute. The old entry times out | 0 | None after the start | Open |
+
+Questions to settle for the two least settled ones. The server has no record of the key and has to stay quiet, so only the client can notice and recover:
+
+- **5:** Is an interruption of 7–9 s acceptable for connections older than 5 minutes? With a lifetime of 30–60 s they do not occur.
+- **7:** Is one hour the right time to keep a minute in the list? Alternatively, the client could open new connections at once when traffic resumes after a long pause, which avoids the interruption but uses them untested.
 
 ## 4. Clocks
 
@@ -161,11 +162,11 @@ The prototype used a simple hash instead of HMAC and is not part of the reposito
 
 Decided by the user on 2026-12-31: obfuscation only; the key belongs to the connection and is calculated from `-k` and the time of opening; the server stays as quiet as possible, without handshake or negotiation.
 
-Proposed: steps of one minute, 5 minutes of tolerance, one hour in the list, always on without an option, the probing rules in 2.3, and the rule in 2.4.
+Proposed, not decided: the handling of all scenarios in section 3, steps of one minute, 5 minutes of tolerance, one hour in the list, always on without an option, the probing rules in 2.3, and the rule in 2.4.
 
 ## 9. Acceptance Criteria
 
-- [ ] Every scenario in section 3 has a test in `tools/pool_test.py`, except 3b if it cannot be simulated.
+- [ ] Every scenario in section 3 has a test in `tools/pool_test.py`, except a change of the network if it cannot be simulated.
 - [ ] Connections opened in different minutes use different keys; keys with zero bytes work.
 - [ ] With data in both directions the server sends no probe replies except one per tested connection.
 - [ ] Blocking either direction of the only connection is detected within 12.5 seconds, also while the server keeps sending.
