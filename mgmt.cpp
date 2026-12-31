@@ -147,7 +147,7 @@ static std::string id_to_string(u64_t id) {
 
 struct client_info_t {
     std::string addr;
-    std::string ips;  // for the list: without port, because every connection has another one
+    std::string ips;  // for text output: without port, because every connection has another one
     std::string listen;
     u64_t first_seen_ms;
     u64_t recv_idle_ms;
@@ -279,8 +279,7 @@ static std::string client_json(const client_info_t &i) {
 static std::string client_show_text(const client_info_t &i) {
     vector<vector<string> > rows;
     rows.push_back({"id", i.id});
-    rows.push_back({"address", i.addr});
-    rows.push_back({"listen", i.listen});
+    rows.push_back({"address", i.ips});
     rows.push_back({"first seen", fmt_duration(i.first_seen_ms)});
     rows.push_back({"last recv", fmt_duration(i.recv_idle_ms)});
     rows.push_back({"last activity", fmt_duration(i.idle_ms) + "   (either direction; used by the idle timeout)"});
@@ -371,11 +370,11 @@ static std::string cmd_client_kill(bool json, const std::string &name) {
 
     conn_manager.kill(c->session_id);
 
-    mylog(log_info, "client %s id %s killed by mgmt, rx pkt=%llu byte=%llu, tx pkt=%llu byte=%llu\n", i.addr.c_str(), i.id.c_str(),
+    mylog(log_info, "client %s from %s killed by mgmt, rx pkt=%llu byte=%llu, tx pkt=%llu byte=%llu\n", i.id.c_str(), i.ips.c_str(),
           (unsigned long long)i.rx_pkt, (unsigned long long)i.rx_byte, (unsigned long long)i.tx_pkt, (unsigned long long)i.tx_byte);
 
     if (json) return reply_ok(client_json(i) + "\n");
-    return reply_ok("killed " + i.addr + "\n");
+    return reply_ok("killed " + i.id + "\n");
 }
 
 static std::string conn_name(const client_info_t &i, const client_slot_info_t &s) {

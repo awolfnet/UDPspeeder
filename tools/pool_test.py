@@ -519,6 +519,9 @@ def kill():
     check("CLIENTS" not in t.ctl("server", "status").stdout.decode(), "status shows clients per listen address")
     row = t.ctl("server", "client", "list").stdout.decode().splitlines()[1]
     check(row.split()[:3] == [c["id"], "127.0.0.1", "4/4"], "list: " + row)
+    show = t.ctl("server", "client", "show", c["id"]).stdout.decode().split("\n\n")
+    check([x.split() for x in show[0].splitlines()[:3]][:2] == [["id", c["id"]], ["address", "127.0.0.1"]] and "listen" not in show[0], show[0])
+    check(all(x["addr"] in show[1] and x["listen"] in show[1] for x in c["connections"]), show[1])
     for name in ("0" * 16, "127.0.0.1:1", "x"):
         r = t.ctl("server", "client", "show", name, ok=False)
         check(r.returncode == 1 and b"no such client" in r.stderr, "%s" % r)
@@ -530,7 +533,8 @@ def kill():
     check(re.match(r"[0-9a-f]{16}  127\.0\.0\.[19] \(\+1\)  5/5  ", row), "two addresses: " + row)
     for i in range(10):
         c = t.clients()[0]
-        t.ctl("server", "client", "kill", c["id"] if i % 2 else random.choice(c["connections"])["addr"])
+        out = t.ctl("server", "client", "kill", c["id"] if i % 2 else random.choice(c["connections"])["addr"]).stdout.decode()
+        check(out == "killed %s\n" % c["id"], out)
         time.sleep(0.5)
     time.sleep(1)
     begin = time.time()

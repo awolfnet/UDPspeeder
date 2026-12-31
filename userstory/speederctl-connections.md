@@ -19,8 +19,8 @@ So that I can see whether connections are replaced as planned, how traffic is sp
 | Command | Change |
 |---|---|
 | `client list` | Same rows, one per client. New columns `ID`, which comes first because several clients behind one NAT have the same address, and `CONNS` (slots in use / known). `ADDRESS` is the IP address of the most recent valid data or keepalive packet without the source port, because a client uses several ports at once. If its connections in use come from other IP addresses too, their number follows, for example `203.0.113.7 (+1)`. The column `LISTEN` is gone for the same reason. JSON still gives `addr` with port and `listen`; `client show` lists them for every connection |
-| `client show <id\|ip:port>` | Accepts the session ID or any current address of the client. Adds the session ID, the number of address changes, and one row per slot |
-| `client kill <id\|ip:port>` | Accepts the same. Removes the whole client with all its connections; the client comes back with its next data packet, as today |
+| `client show <id\|ip:port>` | Accepts the session ID or any current address of the client. Adds the session ID, the number of address changes, and one row per slot. The `address` line at the top of the text is as in `client list`, without a port, and there is no `listen` line; the rows show both for each connection. JSON keeps `addr` and `listen` |
+| `client kill <id\|ip:port>` | Accepts the same. Removes the whole client with all its connections; the client comes back with its next data packet, as today. The text reply names the session ID: `killed 9f3c0a1be27d5846` |
 | `status` | New drop reasons `drop.replay` and `drop.unknown_session`, included in `DROP`. Traffic is counted on the listen address each packet really uses. The text has no column `CLIENTS` per listen address any more, because a client uses several of them; the line `clients` shows how many there are |
 
 - The ID is written as 16 hex digits.
@@ -158,6 +158,7 @@ The server remembers the key number of the killed connection in its slot, so the
 
 - `status` also works on a client-mode instance and shows its connection pool (decided on 2026-12-31).
 - The text of `client list` shows no source port and no listen address, because one of several would be misleading, and starts with the ID (decided on 2027-01-01).
+- The text of `client show` has only the IP address at the top, and `client kill` replies with the ID, for the same reason (decided on 2027-01-01).
 - The text of `status` on a server shows no number of clients per listen address, for the same reason (decided on 2027-01-01).
 - `conns list` and `conns kill`, including how a kill works (section 6, decided on 2027-01-01). `conns kill` takes `<client id>:<slot>`, not addresses. With `conns list`, `status` needs no column with the number of connections.
 
@@ -181,6 +182,7 @@ The server remembers the key number of the killed connection in its slot, so the
 - [x] While the way to the server is blocked, `CONFIRMED` grows and `PROBE` counts on the client, and `REPORTS` changes to `no recv` on the server.
 - [x] `status` shows the probing values and the confirm window given with options.
 - [x] The text of `client list` starts with the ID and shows the IP address without a port and the number of further addresses if there are any. Its JSON is unchanged.
+- [x] The top of the text of `client show` has no port and no listen address, its rows have both, and `client kill` replies with the ID. Their JSON is unchanged.
 - [x] The text of `status` on a server has no column `CLIENTS`. Its JSON is unchanged.
 - [x] `conns list` shows every connection of every client with both addresses, matching captured packets.
 - [x] After `conns kill`, the server sends nothing on that connection, the client replaces it within the calculated time, and the other connections go on. With 4 connections and `-f20:10`, no packet is lost.

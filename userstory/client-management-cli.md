@@ -113,7 +113,7 @@ ADDRESS               LISTEN        FIRST SEEN  LAST RECV  SESSIONS  RX PKT   RX
 
 The third client has sent nothing for 37 minutes, while the `-r` target keeps sending to it. Its session stays active, so neither timeout removes it. This is the kind of dead connection `client kill` is for.
 
-Example output of `client show 192.0.2.44:60001` (illustrative):
+Example output of `client show 192.0.2.44:60001` (illustrative; changed since, see `speederctl-connections.md`):
 
 ```text
 address        192.0.2.44:60001
