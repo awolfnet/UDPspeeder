@@ -176,7 +176,28 @@ Both parts stay XOR obfuscation, and strict encryption stays with WireGuard. The
 | Costs | One more key and coding step. A few more bytes per packet. The header key never changes. After a server restart, recorded packets of any age can create an unused client entry, not only those of the last 5 minutes |
 | Independent of the scheme | The probing rules in 2.3, and the rule in 2.4: its defect with blocked ports at startup exists without connection keys |
 
-To settle if D is chosen: the size of the key number and how it is chosen, and which key covers the CRC32, the IV and the IV length. The server needs the IV and its length to read the header.
+**Proposed byte layout, not decided.** The order of the parts stays as it is today, with the IV at the end of the packet. The header grows by the key number.
+
+```text
+[header, with key number] [data] [CRC32] [IV, 4-32 bytes] [IV length, 1 byte]
+```
+
+| Part | XOR with |
+|---|---|
+| Header | IV and header key |
+| Data and CRC32 | The same IV and the connection key |
+| IV and IV length | Header key |
+
+How the IV is generated does not change: random content and random length for every packet. It makes constant header fields such as the client ID look different in each packet. It is not a secret and adds no encryption strength.
+
+The receiver:
+
+1. Reads the IV length and the IV with the header key.
+2. Decodes the header with the IV and the header key, and drops the packet if the header is invalid.
+3. Calculates the connection key from the client ID and the key number, or takes it from a cache.
+4. Decodes data and CRC32 with the IV and the connection key, and checks the CRC32. Until then, the header is not verified and must not change any state.
+
+To settle if D is chosen: this layout, the size of the key number, and how it is chosen.
 
 ## 8. Decisions
 
