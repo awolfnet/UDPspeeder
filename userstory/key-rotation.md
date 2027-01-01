@@ -272,7 +272,7 @@ Other changes:
 
 The prototype is not part of the repository. With SipHash, its results agreed with two of the published test vectors, the 12 connection pool tests that were run passed, and traffic continued at once after a server restart and after a long pause. `blocked_ports` failed with the earlier HMAC prototype and was not run again; it also fails at random with the present version.
 
-Not tested: WireGuard inside, real networks, slow routers.
+The prototype was not tested with WireGuard inside, on real networks or slow routers. For the finished code see `implementation-plan/key-rotation.md`.
 
 ## 8. Other Schemes Considered
 
@@ -327,6 +327,6 @@ Possible if the tunnel is throttled or blocked in practice, see section 5.2. Eac
 - [x] The server never answers garbage, recorded packets, or packets with a wrong key, and they do not change the state of a client.
 - [x] Packets of the present version do not create a client or crash the server.
 - [x] SipHash-2-4 passes the published test vectors on 64-bit x86.
-- [ ] The same on 32-bit and big-endian machines.
+- [x] The same on 32-bit and big-endian machines (emulated MIPS and ARM).
 - [x] CPU use at the same packet rate is measured before and after, and documented.
 - [ ] The same on the user's router.

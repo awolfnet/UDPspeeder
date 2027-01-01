@@ -943,8 +943,8 @@ def quiet(client, pps, seconds=30):
     traffic = Traffic(pps=pps, size=100)
     time.sleep(seconds)
     check(not traffic.finish(), "loss")
+    replaced = t.pool()["replaced"]  # before decoding, which takes seconds while connections go on being replaced
     types = collections.Counter(h.type for _, _, h in capture.tunnel(False))
-    replaced = t.pool()["replaced"]
     check(types[0x81] > 0 and replaced["failed"] == 0, "%s %s" % (types, replaced))
     t.close()
     return types[0x83], replaced["time"]
