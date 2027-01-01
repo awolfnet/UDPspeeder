@@ -12,6 +12,7 @@
 const int disable_conn_clear = 0;  // a raw connection is called conn.
 
 int report_interval = 0;
+int confirm_window = 3;
 
 void server_clear_function(u64_t u64)  // used in conv_manager in server mode.for server we have to use one udp fd for one conv(udp connection),
 // so we have to close the fd when conv expires
@@ -58,6 +59,15 @@ int conn_manager_t::kill(u64_t session_id) {
     return 0;
 }
 
+bool server_slot_t::is_killed(u16_t number) {
+    if (!killed || number != killed_key_number) return false;
+    u64_t now = get_current_time();
+    if (killed_until == 0) killed_until = now + killed_conn_time;
+    if (now < killed_until) return true;
+    killed = 0;  // the client cannot replace it, for example because its source port is fixed
+    return false;
+}
+
 int conn_info_t::get_send_slots(unsigned char *out) {
     u64_t now = get_current_time();
     int n = 0, last = -1;
@@ -69,7 +79,7 @@ int conn_info_t::get_send_slots(unsigned char *out) {
     if (n == 0 && last >= 0) out[n++] = last;
     return n;
 }
-int conn_info_t::get_send_fd(int slot, int len, address_t *&to) {
+int conn_info_t::get_send_fd(int slot, int len, address_t *&to, u16_t &key_number) {
     server_slot_t &s = slots[slot];
     if (!s.known) return -1;
     s.tx_pkt++;
@@ -77,6 +87,7 @@ int conn_info_t::get_send_fd(int slot, int len, address_t *&to) {
     s.listen_stat->normal_to_fec.output_packet_num++;
     s.listen_stat->normal_to_fec.output_packet_size += len;
     to = &s.addr;
+    key_number = s.key_number;
     return s.listen_fd;
 }
 

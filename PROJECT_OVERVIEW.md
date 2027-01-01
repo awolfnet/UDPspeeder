@@ -13,7 +13,8 @@ UDPspeeder is a C++11 UDP tunnel that uses Reed-Solomon Forward Error Correction
 - `fec_manager.cpp` / `fec_manager.h` - FEC queueing, grouping, encoding, decoding, replay filtering, and dynamic parameter handling.
 - `lib/fec.cpp` / `lib/fec.h` - low-level Vandermonde Reed-Solomon FEC implementation.
 - `lib/rs.cpp` / `lib/rs.h` - Reed-Solomon support implementation.
-- `packet.cpp` / `packet.h` - sequencing, replay protection, obscuring, checksum, XOR encryption, and conversation ID handling.
+- `packet.cpp` / `packet.h` - packet header, checksum, obscuring, and conversation ID handling.
+- `packet_key.cpp` / `packet_key.h` - SipHash, and the keys and header masks calculated from `-k`.
 - `connection.cpp` / `connection.h` - client/server connection and UDP conversation tracking.
 - `delay_manager.cpp` / `delay_manager.h` - delayed packet sending.
 - `fd_manager.cpp` / `fd_manager.h` - socket and file descriptor tracking.

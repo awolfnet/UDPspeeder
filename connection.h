@@ -19,6 +19,7 @@ extern int disable_anti_replay;
 #include "packet.h"
 
 extern int report_interval;
+extern int confirm_window;  // server only: --confirm-window in seconds
 
 const int disable_conv_clear = 0;
 
@@ -228,6 +229,7 @@ struct listen_stat_t {
     u64_t drop_conn_limit;
     u64_t drop_replay;           // packet number already received or too old
     u64_t drop_unknown_session;  // probe or keepalive of a session the server does not know
+    u64_t drop_killed;           // of a connection ended with speederctl conns kill
     fec_drop_stat_t fec_drop;  // discarded by the FEC decoder, by reason
     listen_stat_t() {
         memset(this, 0, sizeof(*this));
@@ -271,6 +273,8 @@ struct replay_window_t {
 
 const u64_t slot_fresh_time = 15 * 1000;  // the server sends on slots it heard from within this time
 
+const u64_t killed_conn_time = 60 * 1000;  // a killed connection works again after this time, if it was not replaced
+
 // server only: one connection slot of a client
 struct server_slot_t {
     int known = 0;
@@ -278,11 +282,28 @@ struct server_slot_t {
     int listen_fd = -1;     // listen socket its packets arrive on
     address_t listen_addr;
     listen_stat_t *listen_stat = 0;
+    u16_t key_number = 0;   // of the client's connection, used for replies
     u64_t highest_number = 0;  // of data and keepalive packets; a higher one moves the address
     u64_t addr_since = 0;
     u64_t last_recv_time = 0;
     // FEC packets, as in stat_t
     u64_t rx_pkt = 0, rx_byte = 0, tx_pkt = 0, tx_byte = 0;
+
+    // a connection ended with speederctl conns kill. its packets are dropped until the client has replaced it
+    int killed = 0;
+    u16_t killed_key_number = 0;
+    u64_t killed_until = 0;  // set when the first packet is dropped
+    void kill() {
+        killed = 1;
+        killed_key_number = key_number;
+        killed_until = 0;
+        known = 0;
+    }
+    bool is_killed(u16_t number);
+
+    bool heard_recently() const {  // within --confirm-window
+        return get_current_time() - last_recv_time < (u64_t)confirm_window * 1000;
+    }
 };
 
 struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for client ,there is only one connection,for server there can be thousand of connection since server can
@@ -337,8 +358,8 @@ struct conn_info_t : not_copy_able_t  // stores info for a raw connection.for cl
 
     // slots to send on now, returns their number. falls back to the slot heard from last
     int get_send_slots(unsigned char *out);
-    // counts the packet and returns the socket and address to send it to
-    int get_send_fd(int slot, int len, address_t *&to);
+    // counts the packet and returns the socket, address and key number to send it with
+    int get_send_fd(int slot, int len, address_t *&to, u16_t &key_number);
 
     conn_info_t() {
         if (program_mode == server_mode) {

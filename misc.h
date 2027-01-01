@@ -44,6 +44,10 @@ extern std::vector<address_t> server_addr_list;  // client only: possible destin
 extern int pool_size;                            // client only: --connections
 extern int conn_lifetime_min, conn_lifetime_max;  // client only: --conn-lifetime in seconds, 0 means no limit
 
+extern int probe_wait_min, probe_wait_max;       // client only: --probe-wait in seconds
+extern int probe_interval;                       // client only: --probe-interval in ms
+extern int probe_count;                          // client only: --probe-count
+
 extern const char *gitversion;  // defined in git_version.h, which only main.cpp includes
 
 extern address_t *out_addr;

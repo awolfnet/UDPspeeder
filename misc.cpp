@@ -6,6 +6,8 @@
  */
 
 #include "misc.h"
+#include "packet_key.h"
+#include <set>
 #include "mgmt.h"
 
 char fifo_file[1000] = "";
@@ -32,6 +34,9 @@ int listen_addr_from_options = 0;
 std::vector<address_t> server_addr_list;
 int pool_size = 1;
 int conn_lifetime_min = 0, conn_lifetime_max = 0;
+int probe_wait_min = 3, probe_wait_max = 7;
+int probe_interval = 500;
+int probe_count = 5;
 address_t *out_addr = 0;
 char *out_interface = 0;
 // u32_t local_ip_uint32,remote_ip_uint32=0;
@@ -665,6 +670,44 @@ int unit_test() {
         printf("fec_drop_stat_t tests passed\n");
     }
 
+    // siphash, against the vectors of its authors: key 00 01 .. 0f, data 00 01 ..
+    {
+        unsigned char data[16];
+        for (int i = 0; i < 16; i++) data[i] = (unsigned char)i;
+        assert(siphash(data, data, 0) == 0x726fdb47dd0e0e31ull);
+        assert(siphash(data, data, 1) == 0x74f839c593dc67fdull);
+        assert(siphash(data, data, 7) == 0xab0200f58b01d137ull);
+        assert(siphash(data, data, 8) == 0x93f5f5799a932462ull);
+        assert(siphash(data, data, 15) == 0xa129ca6149be45e5ull);
+    }
+
+    // packets of one client and one size must not have bytes, or pairs of bytes, that are always related
+    {
+        const int size = session_header_len + 100 + 4 + 20 + 1;  // those with an iv of 20 bytes
+        std::set<int> last, pair;
+        unsigned char key[xor_key_len];
+        memcpy(key, get_conn_key(7, 1), sizeof(key));
+        assert(memcmp(key, get_conn_key(7, 2), sizeof(key)) != 0);
+        assert(memcmp(key, get_conn_key(8, 1), sizeof(key)) != 0);
+        assert(memcmp(key, get_conn_key(7, 1), sizeof(key)) == 0);
+        for (int i = 0; i < 100000; i++) {
+            char buf[buf_len] = {0};
+            session_header_t h;
+            h.type = pkt_c2s_data;
+            h.slot = 0;
+            h.session_id = 7;
+            h.key_number = 1;
+            h.number = i;
+            int n = 100;
+            put_session_header(buf, n, h);
+            do_cook(buf, n);
+            if (n != size) continue;
+            last.insert((unsigned char)buf[n - 1]);
+            pair.insert((unsigned char)(buf[5] ^ buf[n - 21 + 5]));  // a byte of the client id and the iv byte it is xored with
+        }
+        assert(last.size() > 200 && pair.size() > 200);
+    }
+
     // session header and the replay window
     {
         char buf[buf_len];
@@ -674,20 +717,23 @@ int unit_test() {
             h.type = pkt_s2c_data;
             h.slot = max_slot_num - 1;
             h.session_id = 0xfedcba9876543210ull;
+            h.key_number = 0xffff;
             h.number = max_packet_number - 1;
             int n = len;
             put_session_header(buf, n, h);
             assert(n == len + session_header_len);
             do_cook(buf, n);
+            assert(n >= len + session_header_len + 4 + iv_min + 1 && n <= len + session_header_len + 4 + iv_max + 1);
             assert(de_cook(buf, n) == 0 && n == len + session_header_len);
             assert(get_session_header(buf, n, g) == 0);
-            assert(g.type == h.type && g.slot == h.slot && g.session_id == h.session_id && g.number == h.number);
+            assert(g.type == h.type && g.slot == h.slot && g.session_id == h.session_id && g.key_number == h.key_number && g.number == h.number);
             for (int i = 0; i < len; i++) assert(buf[session_header_len + i] == (char)(i * 7));
             assert(get_session_header(buf, session_header_len - 1, g) == -1);
             buf[1] = max_slot_num;
             assert(get_session_header(buf, n, g) == -1);
             buf[1] = 0;
-            write_u64(buf + 10, max_packet_number);
+            assert(get_session_header(buf, n, g) == 0);
+            buf[0] = 0x04;
             assert(get_session_header(buf, n, g) == -1);
         }
 
@@ -776,18 +822,24 @@ static int parse_number(const char *str, int min, int max, int &value) {
     return 0;
 }
 
-// --conn-lifetime: N or N-M, in seconds. Exits on error.
-static void parse_conn_lifetime(const char *str) {
-    const int min = 5, max = 7 * 24 * 3600;
+// N or N-M, in seconds. Exits on error.
+static void parse_seconds_range(const char *option, const char *str, int min, int max, int &value_min, int &value_max) {
     std::string from = str, to = str;
     const char *dash = strchr(str, '-');
     if (dash != NULL) {
         from = std::string(str, dash - str);
         to = dash + 1;
     }
-    if (parse_number(from.c_str(), min, max, conn_lifetime_min) != 0 || parse_number(to.c_str(), min, max, conn_lifetime_max) != 0 ||
-        conn_lifetime_min > conn_lifetime_max) {
-        mylog(log_fatal, "invalid --conn-lifetime %s: expected seconds or a range like 30-60, from %d to %d\n", str, min, max);
+    if (parse_number(from.c_str(), min, max, value_min) != 0 || parse_number(to.c_str(), min, max, value_max) != 0 || value_min > value_max) {
+        mylog(log_fatal, "invalid --%s %s: expected seconds or a range like %d-%d, from %d to %d\n", option, str, min, min * 2, min, max);
+        myexit(-1);
+    }
+}
+
+// one number. Exits on error.
+static void parse_number_option(const char *option, const char *str, int min, int max, int &value) {
+    if (parse_number(str, min, max, value) != 0) {
+        mylog(log_fatal, "invalid --%s %s: expected a number from %d to %d\n", option, str, min, max);
         myexit(-1);
     }
 }
@@ -879,6 +931,10 @@ void process_arg(int argc, char *argv[]) {
             {"server-port", required_argument, 0, 1},
             {"connections", required_argument, 0, 1},
             {"conn-lifetime", required_argument, 0, 1},
+            {"probe-wait", required_argument, 0, 1},
+            {"probe-interval", required_argument, 0, 1},
+            {"probe-count", required_argument, 0, 1},
+            {"confirm-window", required_argument, 0, 1},
             //{"sub-net", required_argument, 0, 1},
             {"local-address", required_argument, 0, 1},
             {"remote-address", required_argument, 0, 1},
@@ -931,7 +987,7 @@ void process_arg(int argc, char *argv[]) {
     std::vector<address_t> listen_ips;
     std::vector<int> listen_ports;
     std::vector<char> listen_port_used(65536, 0);
-    int has_server_address = 0, has_server_port = 0, has_pool_option = 0;
+    int has_server_address = 0, has_server_port = 0, has_pool_option = 0, has_probe_option = 0, has_confirm_window = 0;
     std::vector<address_t> server_ips;
     std::vector<int> server_ports;
     std::vector<char> server_port_used(65536, 0);
@@ -1161,13 +1217,22 @@ void process_arg(int argc, char *argv[]) {
                     parse_port_option("server-port", optarg, server_ports, server_port_used);
                 } else if (strcmp(long_options[option_index].name, "connections") == 0) {
                     has_pool_option = 1;
-                    if (parse_number(optarg, 1, max_slot_num, pool_size) != 0) {
-                        mylog(log_fatal, "invalid --connections %s: expected a number from 1 to %d\n", optarg, max_slot_num);
-                        myexit(-1);
-                    }
+                    parse_number_option("connections", optarg, 1, max_slot_num, pool_size);
                 } else if (strcmp(long_options[option_index].name, "conn-lifetime") == 0) {
                     has_pool_option = 1;
-                    parse_conn_lifetime(optarg);
+                    parse_seconds_range("conn-lifetime", optarg, 5, 7 * 24 * 3600, conn_lifetime_min, conn_lifetime_max);
+                } else if (strcmp(long_options[option_index].name, "probe-wait") == 0) {
+                    has_probe_option = 1;
+                    parse_seconds_range("probe-wait", optarg, 1, 60, probe_wait_min, probe_wait_max);
+                } else if (strcmp(long_options[option_index].name, "probe-interval") == 0) {
+                    has_probe_option = 1;
+                    parse_number_option("probe-interval", optarg, 100, 5000, probe_interval);
+                } else if (strcmp(long_options[option_index].name, "probe-count") == 0) {
+                    has_probe_option = 1;
+                    parse_number_option("probe-count", optarg, 1, 20, probe_count);
+                } else if (strcmp(long_options[option_index].name, "confirm-window") == 0) {
+                    has_confirm_window = 1;
+                    parse_number_option("confirm-window", optarg, 1, 60, confirm_window);
                 } else if (strcmp(long_options[option_index].name, "keep-reconnect") == 0) {
                     keep_reconnect = 1;
                     mylog(log_info, "keep_reconnect enabled\n");
@@ -1236,6 +1301,17 @@ void process_arg(int argc, char *argv[]) {
     if ((has_server_address || has_server_port || has_pool_option) && program_mode != client_mode) {
         mylog(log_fatal, "--server-address, --server-port, --connections and --conn-lifetime are only valid with -c\n");
         myexit(-1);
+    }
+    if (has_probe_option && program_mode != client_mode) {
+        mylog(log_fatal, "--probe-wait, --probe-interval and --probe-count are only valid with -c\n");
+        myexit(-1);
+    }
+    if (has_confirm_window && program_mode != server_mode) {
+        mylog(log_fatal, "--confirm-window is only valid with -s\n");
+        myexit(-1);
+    }
+    if (probe_count * probe_interval < 1000) {
+        mylog(log_warn, "a connection fails if its probes are not answered within %d ms, slow or lossy links may need more\n", probe_count * probe_interval);
     }
     if (has_server_address != has_server_port) {
         mylog(log_fatal, "--server-address and --server-port must be used together\n");

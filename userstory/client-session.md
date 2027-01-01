@@ -1,6 +1,6 @@
 # User Story: Client Sessions — Identify a Client by ID Instead of by Address
 
-Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. This is the base of `connection-pool.md`.
+Status: implemented, see `implementation-plan/client-connection-pool.md` for what was tested. This is the base of `connection-pool.md`. The packet format was changed later by `key-rotation.md`.
 
 ## 1. User Story
 
@@ -48,14 +48,14 @@ Out of scope: opening more than one connection or replacing connections (`connec
 ### 3.2 Packet Format
 
 ```text
-type (1) | slot (1) | session ID (8) | packet number (8) | payload | CRC32 (4) | random IV (4-32) | IV length (1)
+type (1) | slot (1) | session ID (8) | key number (2) | packet number (6) | payload | CRC32 (4) | random IV (4-32) | IV length (1)
 ```
 
-- The 18-byte header is new. The rest is what `do_cook()` does today: CRC32 over header and payload, XOR with the random IV, XOR with `-k`.
+- The 18-byte header is new. CRC32 covers header and payload. All parts are XORed with the random IV and keys derived from `-k`, see `key-rotation.md`, section 2.2. (The first implementation had an 8-byte packet number and one XOR key, `-k` itself.)
 - The payload of a data packet is exactly what the FEC encoder outputs today. FEC itself does not change.
 - The packet number starts at 0 for a new session and increases by one for every packet the client sends, over all its connections. The server numbers its packets too, but the client does not check them.
 - Types: data, keepalive (no payload), probe and probe reply. The last three are used by `connection-pool.md`. The two directions use different type values, so a packet sent back to its sender is dropped. Unknown types are dropped.
-- A slot above 15 or a packet number of 2^48 or more is invalid. Together with the type, this filters out packets of an old version with the same `-k`.
+- An unknown type or a slot above 15 is invalid. Together with the CRC32, this filters out packets of an old version with the same `-k`.
 
 Size compared with today:
 
@@ -97,7 +97,7 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 ### 4.2 General
 
 - No threads; keep the libev loop.
-- Reuse `do_cook()` and `de_cook()` unchanged; add and remove the header around them. No new library is needed.
+- Reuse `do_cook()` and `de_cook()`; add and remove the header around them. No new library is needed. (`key-rotation.md` has replaced both functions since.)
 - Key `conn_manager_t` by session ID instead of address. Remove the lookup by address, the old format, and the `disable_obscure` and `disable_checksum` switches.
 
 ## 5. Relation to Other User Stories
@@ -105,14 +105,14 @@ This also covers a client whose NAT mapping changes or that moves between Wi-Fi 
 - `client-management-cli.md` decided that clients are identified only by IP:port and that no client ID is added. This story replaces that decision.
 - `port-hopping-phase1-multi-listen.md` requires an unchanged client to work with the server, and identifies clients by source address. Both end with this story; the listen options stay as they are.
 - `p2p-policy-based-ip-tunnel.md` needs the server to follow the client's address. Section 3.3 provides it.
-- `key-rotation.md` (draft) changes the XOR key by time, which shortens how long a computed key is useful.
+- `key-rotation.md` gives each connection its own XOR key and changes how the header is masked. The packet size stays the same.
 - `server-status-query.md`: packets rejected as repeated or too old get a new counter, `drop.replay`, and keepalives and probes with an unknown session ID get `drop.unknown_session`. Accepted keepalives and probes are not counted as traffic.
 
 ## 6. Known Limits
 
 The XOR protection is weak by design, and this was accepted (section 7):
 
-- `-k` can be computed from captured traffic. Someone who has it can read the session ID, link all ports and connections of a client, and forge packets with that ID. A forged packet can redirect the server's replies to them, or use a high packet number so that the client's real packets are rejected as too old.
+- Since `key-rotation.md`, a random `-k` cannot be computed from captured traffic, but the key of a single connection can, by someone who knows the format. Someone who has `-k` can read the session ID, link all ports and connections of a client, and forge packets with that ID. A forged packet can redirect the server's replies to them, or use a high packet number so that the client's real packets are rejected as too old.
 - What they get is still encrypted by WireGuard. The damage is an interrupted tunnel, not readable data. Restarting the client gives it a new ID.
 - The packet number stops only plain resending of recorded packets by someone without the key.
 - A recorded packet of a session the server no longer knows can create an unused client entry until it times out, as today.

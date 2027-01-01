@@ -31,7 +31,8 @@ static void print_help() {
     printf("                   [--listen-port port|from-to ...] -r remote_ip:remote_port  [options]\n");
     printf("\n");
     printf("common options, must be same on both sides:\n");
-    printf("    -k,--key              <string>        key for simple xor encryption. if not set, xor is disabled\n");
+    printf("    -k,--key              <string>        key to obscure the packets, 32 random hex digits are recommended.\n");
+    printf("                                          this is no strong encryption. without it, anyone can read the packets\n");
 
     printf("main options:\n");
     printf("    -f,--fec              x:y             forward error correction, send y redundant packets for every x packets\n");
@@ -57,6 +58,13 @@ static void print_help() {
     printf("                                          destination. default: no limit, connections are replaced only if they fail.\n");
 
     printf("advanced options:\n");
+    printf("    --probe-wait          <min>[-<max>]   client only. check a connection if data was sent on it and nothing confirmed that it\n");
+    printf("                                          works for a random time in this range, unit: s, 1-60, default: 3-7.\n");
+    printf("    --probe-interval      <number>        client only. time between two probes of a check, unit: ms, 100-5000, default: 500.\n");
+    printf("    --probe-count         <number>        client only. a connection has failed after this many probes without an answer,\n");
+    printf("                                          1-20, default: 5.\n");
+    printf("    --confirm-window      <number>        server only. tell the client that a connection works if something was received on it\n");
+    printf("                                          within this time, unit: s, 1-60, default: 3.\n");
     printf("    --mode                <number>        fec-mode,available values: 0,1; mode 0(default) costs less bandwidth,no mtu problem.\n");
     printf("                                          mode 1 usually introduces less latency, but you have to care about mtu.\n");
     printf("    --mtu                 <number>        mtu. for mode 0, the program will split packet to segment smaller than mtu value.\n");

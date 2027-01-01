@@ -186,6 +186,7 @@ static void send_probe_reply(listen_sock_t *ls, address_t &addr, const session_h
     dest.session_id = probe.session_id;
     dest.pkt_type = pkt_s2c_probe_reply;
     dest.slot = probe.slot;
+    dest.key_number = probe.key_number;
     delay_send(0, dest, payload, len);
 }
 
@@ -194,7 +195,8 @@ static void update_slot(conn_info_t &conn_info, listen_sock_t *ls, address_t &ad
     server_slot_t &s = conn_info.slots[h.slot];
     u64_t now = get_current_time();
     bool same = s.known && s.listen_fd == ls->fd && s.addr == addr;
-    if (!same && (!s.known || h.number > s.highest_number)) {
+    // after a kill, a late packet of the connection that had the slot before must not take it over
+    if (!same && ((!s.known && !s.killed) || h.number > s.highest_number)) {
         if (s.known) {
             conn_info.addr_changes++;
             if (log_level >= log_debug) {
@@ -205,14 +207,19 @@ static void update_slot(conn_info_t &conn_info, listen_sock_t *ls, address_t &ad
             }
         }
         s.known = 1;
+        s.killed = 0;  // replaced
         s.addr = addr;
         s.listen_fd = ls->fd;
         s.listen_addr = ls->addr;
         s.listen_stat = &ls->stat;
+        s.key_number = h.key_number;
         s.addr_since = now;
         same = true;
     }
-    if (h.number > s.highest_number) s.highest_number = h.number;
+    if (h.number > s.highest_number) {
+        s.highest_number = h.number;
+        s.key_number = h.key_number;
+    }
     if (same) s.last_recv_time = now;
 
     if (h.number >= conn_info.highest_number) {
@@ -323,6 +330,10 @@ static void local_listen_cb(struct ev_loop *loop, struct ev_io *watcher, int rev
     if (!conn_info.replay_window.accept(header.number)) {
         mylog(log_debug, "packet number %llu of client %016llx repeated or too old\n", header.number, header.session_id);
         ls->stat.drop_replay++;
+        return;
+    }
+    if (conn_info.slots[header.slot].is_killed(header.key_number)) {
+        ls->stat.drop_killed++;
         return;
     }
 

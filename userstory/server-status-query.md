@@ -117,6 +117,7 @@ Dropped packets are counted per listen address, as packet counts, one counter pe
 | From a new client while `max_conn_num` clients exist | `drop.conn_limit` | `new connection ... ignored` warning |
 | Packet number already received or too old (added by `client-session.md`) | `drop.replay` | - |
 | Keepalive or probe of an unknown session (added by `client-session.md`) | `drop.unknown_session` | - |
+| Packet of a connection ended with `conns kill` (added by `speederctl-connections.md`) | `drop.killed` | - |
 
 - A packet is counted under exactly one reason, the first check it fails, in the order above.
 - Received packets on a listen address = RX FEC packets + accepted keepalives and probes + all dropped packets on it, apart from `recvfrom` errors, which have no packet and are not counted.
